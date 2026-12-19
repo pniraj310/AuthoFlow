@@ -52,6 +52,9 @@ export const LoginPage: React.FC = () => {
       .then(res => {
         if (mounted) setNeedsAdminSetup(Boolean(res.needsAdminSetup));
       })
+      .catch(() => {
+        if (mounted) setNeedsAdminSetup(false);
+      })
       .finally(() => {
         if (mounted) setCheckingBootstrap(false);
       });

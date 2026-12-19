@@ -2479,6 +2479,11 @@ export async function createApp(options?: {
     }
   });
 
+  // Health check endpoint for Render / load balancers
+  app.get('/api/health', (_req, res) => {
+    return res.status(200).json({ status: 'ok' });
+  });
+
   // ============================================================
   // VITE MIDDLEWARE / STATIC SERVING
   // ============================================================
@@ -2492,10 +2497,24 @@ export async function createApp(options?: {
       });
       app.use(vite.middlewares);
     } else {
-      app.use(express.static(path.join(__dirname, 'dist')));
-      app.get('*', (_req, res) => {
-        res.sendFile(path.join(__dirname, 'dist', 'index.html'));
-      });
+      const distDir = path.join(__dirname, 'dist');
+      const indexHtml = path.join(distDir, 'index.html');
+      if (fs.existsSync(indexHtml)) {
+        app.use(express.static(distDir));
+        app.get('*', (req, res) => {
+          if (req.path.startsWith('/api/')) {
+            return res.status(404).json({ error: 'Not Found', message: 'API route not found.' });
+          }
+          return res.sendFile(indexHtml);
+        });
+      } else {
+        app.get('/', (_req, res) => {
+          return res.status(200).json({ status: 'ok', service: 'AuthFlow AI API' });
+        });
+        app.all('/api/*', (_req, res) => {
+          return res.status(404).json({ error: 'Not Found', message: 'API route not found.' });
+        });
+      }
     }
   }
 
@@ -2504,8 +2523,9 @@ export async function createApp(options?: {
 
 async function startServer() {
   const { app, db } = await createApp();
-  app.listen(PORT, () => {
-    console.log(`AuthFlow AI server running on port ${PORT} (${db.kind} persistence)`);
+  const host = '0.0.0.0';
+  app.listen(PORT, host, () => {
+    console.log(`AuthFlow AI server running on http://${host}:${PORT} (${db.kind} persistence)`);
   });
 }
 

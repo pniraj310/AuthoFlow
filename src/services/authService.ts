@@ -86,6 +86,13 @@ async function parseErrorMessage(response: Response, fallback: string): Promise<
   return err.message;
 }
 
+const API_BASE_URL = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
+
+function apiUrl(path: string): string {
+  if (!path.startsWith('/') || !API_BASE_URL) return path;
+  return `${API_BASE_URL}${path}`;
+}
+
 async function apiFetch(input: string, init: RequestInit = {}, retryOn401 = true): Promise<Response> {
   const headers = new Headers(init.headers || {});
   if (!headers.has('Content-Type') && init.body && typeof init.body === 'string') {
@@ -96,7 +103,8 @@ async function apiFetch(input: string, init: RequestInit = {}, retryOn401 = true
     headers.set('Authorization', `Bearer ${inMemoryAccessToken}`);
   }
 
-  const response = await fetch(input, {
+  const targetUrl = apiUrl(input);
+  const response = await fetch(targetUrl, {
     ...init,
     headers,
     credentials: 'include'
@@ -115,7 +123,7 @@ async function apiFetch(input: string, init: RequestInit = {}, retryOn401 = true
     if (refreshed?.token) {
       const retryHeaders = new Headers(headers);
       retryHeaders.set('Authorization', `Bearer ${refreshed.token}`);
-      return fetch(input, {
+      return fetch(targetUrl, {
         ...init,
         headers: retryHeaders,
         credentials: 'include'
@@ -169,7 +177,7 @@ export class AuthService {
 
   static async getAuthConfig(): Promise<AuthConfigResponse> {
     try {
-      const res = await fetch('/api/auth/config', { credentials: 'include' });
+      const res = await fetch(apiUrl('/api/auth/config'), { credentials: 'include' });
       if (!res.ok) {
         return {
           googleClientId: import.meta.env.VITE_GOOGLE_CLIENT_ID || null,
@@ -188,11 +196,21 @@ export class AuthService {
   }
 
   static async getBootstrapStatus(): Promise<{ needsAdminSetup: boolean }> {
-    const res = await fetch('/api/auth/bootstrap-status', { credentials: 'include' });
-    if (!res.ok) {
-      throw await buildApiError(res, 'Unable to verify administrator setup status.');
+    const url = apiUrl('/api/auth/bootstrap-status');
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await fetch(url, { credentials: 'include' });
+        if (!res.ok) {
+          return { needsAdminSetup: false };
+        }
+        return await res.json();
+      } catch {
+        if (attempt === 0) {
+          await new Promise(resolve => setTimeout(resolve, 600));
+        }
+      }
     }
-    return res.json();
+    return { needsAdminSetup: false };
   }
 
   static async bootstrapAdmin(payload: {
@@ -353,7 +371,7 @@ export class AuthService {
     if (refreshPromise) return refreshPromise;
     refreshPromise = (async () => {
       try {
-        const res = await fetch('/api/auth/refresh', {
+        const res = await fetch(apiUrl('/api/auth/refresh'), {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
