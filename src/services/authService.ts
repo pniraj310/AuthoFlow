@@ -1,0 +1,568 @@
+import {
+  User,
+  UserRole,
+  AccountStatus,
+  AuthResponse,
+  AuthConfigResponse,
+  PatientRegistrationData,
+  AdminUsersPageResponse,
+  RoleDefinition,
+  PermissionDefinition,
+  AdminDashboardStats,
+  AuditLogEntry,
+  PriorAuthorization,
+  QueueRuleConfig,
+  SlaRuleConfig,
+  SecurityPolicyConfig
+} from '../types';
+
+export const ROLE_DASHBOARD_ROUTES: Record<UserRole, string> = {
+  PATIENT: '/patient/dashboard',
+  DOCTOR: '/doctor/dashboard',
+  HOSPITAL_STAFF: '/hospital/dashboard',
+  INSURANCE_REVIEWER: '/reviewer/dashboard',
+  ADMIN: '/admin/dashboard'
+};
+
+// Strictly in-memory session storage (no localStorage/sessionStorage for tokens or user records)
+let inMemoryAccessToken: string | null = null;
+let inMemoryUser: User | null = null;
+let refreshPromise: Promise<AuthResponse | null> | null = null;
+
+export interface AuthApiError extends Error {
+  code?: string;
+  status?: number;
+  retryAfterSeconds?: number;
+}
+
+export interface PasswordStrengthResult {
+  score: number;
+  hasMinLength: boolean;
+  hasUpper: boolean;
+  hasLower: boolean;
+  hasNumber: boolean;
+  hasSpecial: boolean;
+}
+
+export type GoogleAuthInput =
+  | string
+  | {
+      credential: string;
+      mode?: 'login' | 'register';
+      termsAccepted?: boolean;
+      phoneNumber?: string;
+      countryCode?: string;
+    };
+
+async function buildApiError(response: Response, fallback: string): Promise<AuthApiError> {
+  const err: AuthApiError = new Error(fallback);
+  err.status = response.status;
+  try {
+    const contentType = response.headers.get('content-type') || '';
+    if (contentType.includes('application/json')) {
+      const body = await response.json();
+      err.message = body?.message || body?.error || fallback;
+      if (body?.code) err.code = String(body.code);
+      if (typeof body?.retryAfterSeconds === 'number') {
+        err.retryAfterSeconds = body.retryAfterSeconds;
+      }
+      return err;
+    }
+    if (response.status === 403) {
+      err.message = 'Access denied (HTTP 403). Your account or permissions do not permit this action.';
+    }
+    return err;
+  } catch {
+    if (response.status === 403) {
+      err.message = 'Access denied (HTTP 403). Your account or permissions do not permit this action.';
+    }
+    return err;
+  }
+}
+
+async function parseErrorMessage(response: Response, fallback: string): Promise<string> {
+  const err = await buildApiError(response, fallback);
+  return err.message;
+}
+
+async function apiFetch(input: string, init: RequestInit = {}, retryOn401 = true): Promise<Response> {
+  const headers = new Headers(init.headers || {});
+  if (!headers.has('Content-Type') && init.body && typeof init.body === 'string') {
+    headers.set('Content-Type', 'application/json');
+  }
+  headers.set('X-Requested-With', 'XMLHttpRequest');
+  if (inMemoryAccessToken) {
+    headers.set('Authorization', `Bearer ${inMemoryAccessToken}`);
+  }
+
+  const response = await fetch(input, {
+    ...init,
+    headers,
+    credentials: 'include'
+  });
+
+  const skipRefresh =
+    input.startsWith('/api/auth/login') ||
+    input.startsWith('/api/auth/register') ||
+    input.startsWith('/api/auth/google') ||
+    input.startsWith('/api/auth/otp/') ||
+    input.startsWith('/api/auth/refresh') ||
+    input.startsWith('/api/auth/bootstrap-admin');
+
+  if (response.status === 401 && retryOn401 && !skipRefresh) {
+    const refreshed = await AuthService.refreshSession();
+    if (refreshed?.token) {
+      const retryHeaders = new Headers(headers);
+      retryHeaders.set('Authorization', `Bearer ${refreshed.token}`);
+      return fetch(input, {
+        ...init,
+        headers: retryHeaders,
+        credentials: 'include'
+      });
+    }
+  }
+
+  return response;
+}
+
+export class AuthService {
+  static getAccessToken(): string | null {
+    return inMemoryAccessToken;
+  }
+
+  static getCurrentUser(): User | null {
+    return inMemoryUser;
+  }
+
+  static setSession(token: string | null, user: User | null): void {
+    inMemoryAccessToken = token;
+    inMemoryUser = user;
+  }
+
+  static clearSession(): void {
+    inMemoryAccessToken = null;
+    inMemoryUser = null;
+  }
+
+  static checkPasswordStrength(password: string): PasswordStrengthResult {
+    const val = typeof password === 'string' ? password : '';
+    const hasMinLength = val.length >= 8;
+    const hasUpper = /[A-Z]/.test(val);
+    const hasLower = /[a-z]/.test(val);
+    const hasNumber = /\d/.test(val);
+    const hasSpecial = /[^A-Za-z0-9]/.test(val);
+    const score = [hasMinLength, hasUpper, hasLower, hasNumber, hasSpecial].filter(Boolean).length;
+    return { score, hasMinLength, hasUpper, hasLower, hasNumber, hasSpecial };
+  }
+
+  static verifyRoleAccess(requiredRole: UserRole | UserRole[], actualRole: UserRole): { authorized: boolean; status: number } {
+    if (actualRole === 'ADMIN') {
+      return { authorized: true, status: 200 };
+    }
+    const allowed = Array.isArray(requiredRole) ? requiredRole : [requiredRole];
+    if (allowed.includes(actualRole)) {
+      return { authorized: true, status: 200 };
+    }
+    return { authorized: false, status: 403 };
+  }
+
+  static async getAuthConfig(): Promise<AuthConfigResponse> {
+    try {
+      const res = await fetch('/api/auth/config', { credentials: 'include' });
+      if (!res.ok) {
+        return {
+          googleClientId: import.meta.env.VITE_GOOGLE_CLIENT_ID || null,
+          smtpConfigured: false,
+          oauthCodeFlowEnabled: false
+        };
+      }
+      return res.json();
+    } catch {
+      return {
+        googleClientId: import.meta.env.VITE_GOOGLE_CLIENT_ID || null,
+        smtpConfigured: false,
+        oauthCodeFlowEnabled: false
+      };
+    }
+  }
+
+  static async getBootstrapStatus(): Promise<{ needsAdminSetup: boolean }> {
+    const res = await fetch('/api/auth/bootstrap-status', { credentials: 'include' });
+    if (!res.ok) {
+      throw await buildApiError(res, 'Unable to verify administrator setup status.');
+    }
+    return res.json();
+  }
+
+  static async bootstrapAdmin(payload: {
+    firstName: string;
+    lastName: string;
+    email: string;
+    password: string;
+    confirmPassword: string;
+  }): Promise<{ success: boolean; message: string }> {
+    const res = await apiFetch('/api/auth/bootstrap-admin', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }, false);
+    if (!res.ok) {
+      throw await buildApiError(res, 'Failed to initialize administrator account.');
+    }
+    return res.json();
+  }
+
+  static async registerPatient(payload: PatientRegistrationData): Promise<{
+    success: boolean;
+    requiresEmailVerification?: boolean;
+    emailDispatched?: boolean;
+    message: string;
+  }> {
+    const res = await apiFetch('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }, false);
+    if (!res.ok) {
+      throw await buildApiError(res, 'Unable to register patient account.');
+    }
+    return res.json();
+  }
+
+  static async login(email: string, password: string): Promise<AuthResponse> {
+    const res = await apiFetch('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ email, password })
+    }, false);
+    if (!res.ok) {
+      throw await buildApiError(res, 'Invalid email or password.');
+    }
+    const data: AuthResponse = await res.json();
+    inMemoryAccessToken = data.token;
+    inMemoryUser = data.user;
+    return data;
+  }
+
+  static async verifyEmail(token: string): Promise<{ success: boolean; message: string }> {
+    const res = await apiFetch('/api/auth/email/verify', {
+      method: 'POST',
+      body: JSON.stringify({ token })
+    }, false);
+    if (!res.ok) {
+      throw await buildApiError(res, 'Unable to verify email address.');
+    }
+    return res.json();
+  }
+
+  static async resendEmailVerification(email: string): Promise<{
+    success: boolean;
+    emailDispatched?: boolean;
+    retryAfterSeconds?: number;
+    message: string;
+  }> {
+    const res = await apiFetch('/api/auth/email/resend', {
+      method: 'POST',
+      body: JSON.stringify({ email })
+    }, false);
+    if (!res.ok) {
+      throw await buildApiError(res, 'Unable to resend verification email.');
+    }
+    return res.json();
+  }
+
+  static async sendOtp(payload: { channel: 'EMAIL'; identifier: string }): Promise<{
+    success: boolean;
+    resendCooldownSeconds?: number;
+    message: string;
+  }> {
+    const res = await apiFetch('/api/auth/otp/send', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }, false);
+    if (!res.ok) {
+      throw await buildApiError(res, 'Unable to send OTP verification code.');
+    }
+    return res.json();
+  }
+
+  static async verifyOtp(payload: { channel: 'EMAIL'; identifier: string; code: string }): Promise<AuthResponse> {
+    const res = await apiFetch('/api/auth/otp/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }, false);
+    if (!res.ok) {
+      throw await buildApiError(res, 'Invalid or expired OTP code.');
+    }
+    const data: AuthResponse = await res.json();
+    inMemoryAccessToken = data.token;
+    inMemoryUser = data.user;
+    return data;
+  }
+
+  static async forgotPassword(email: string): Promise<{ success: boolean; message: string }> {
+    const res = await apiFetch('/api/auth/forgot-password', {
+      method: 'POST',
+      body: JSON.stringify({ email })
+    }, false);
+    if (!res.ok) {
+      throw await buildApiError(res, 'Unable to process password reset request.');
+    }
+    return res.json();
+  }
+
+  static async resetPassword(payload: { token: string; newPassword: string }): Promise<{ success: boolean; message: string }> {
+    const res = await apiFetch('/api/auth/reset-password', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }, false);
+    if (!res.ok) {
+      throw await buildApiError(res, 'Unable to reset password.');
+    }
+    return res.json();
+  }
+
+  static async changePassword(payload: { currentPassword?: string; newPassword: string }): Promise<AuthResponse> {
+    const res = await apiFetch('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) {
+      throw await buildApiError(res, 'Unable to update password.');
+    }
+    const data: AuthResponse = await res.json();
+    inMemoryAccessToken = data.token;
+    inMemoryUser = data.user;
+    return data;
+  }
+
+  static async authenticateWithGoogle(input: GoogleAuthInput): Promise<AuthResponse> {
+    const body = typeof input === 'string' ? { credential: input } : input;
+    const res = await apiFetch('/api/auth/google', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }, false);
+    if (!res.ok) {
+      throw await buildApiError(res, 'Google authentication failed.');
+    }
+    const data: AuthResponse = await res.json();
+    inMemoryAccessToken = data.token;
+    inMemoryUser = data.user;
+    return data;
+  }
+
+  static async refreshSession(): Promise<AuthResponse | null> {
+    if (refreshPromise) return refreshPromise;
+    refreshPromise = (async () => {
+      try {
+        const res = await fetch('/api/auth/refresh', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest'
+          },
+          credentials: 'include'
+        });
+        if (!res.ok) {
+          this.clearSession();
+          return null;
+        }
+        const data: AuthResponse = await res.json();
+        inMemoryAccessToken = data.token;
+        inMemoryUser = data.user;
+        return data;
+      } catch {
+        this.clearSession();
+        return null;
+      } finally {
+        refreshPromise = null;
+      }
+    })();
+    return refreshPromise;
+  }
+
+  static async logout(): Promise<void> {
+    try {
+      await apiFetch('/api/auth/logout', { method: 'POST' }, false);
+    } finally {
+      this.clearSession();
+    }
+  }
+
+  static async getMe(): Promise<User> {
+    const res = await apiFetch('/api/auth/me');
+    if (!res.ok) {
+      throw new Error(await parseErrorMessage(res, 'Session expired.'));
+    }
+    const user: User = await res.json();
+    inMemoryUser = user;
+    return user;
+  }
+
+  // ============================================================
+  // ADMIN USER, ROLE, PERMISSION & SETTINGS APIs
+  // ============================================================
+
+  static async fetchAdminStats(): Promise<AdminDashboardStats> {
+    const res = await apiFetch('/api/admin/stats');
+    if (!res.ok) throw new Error(await parseErrorMessage(res, 'Unable to load admin statistics.'));
+    return res.json();
+  }
+
+  static async fetchAdminUsers(params: {
+    search?: string;
+    role?: string;
+    status?: string;
+    sortBy?: string;
+    sortDir?: 'asc' | 'desc';
+    page?: number;
+    size?: number;
+  }): Promise<AdminUsersPageResponse> {
+    const qs = new URLSearchParams();
+    if (params.search) qs.set('search', params.search);
+    if (params.role && params.role !== 'ALL') qs.set('role', params.role);
+    if (params.status && params.status !== 'ALL') qs.set('status', params.status);
+    if (params.sortBy) qs.set('sortBy', params.sortBy);
+    if (params.sortDir) qs.set('sortDir', params.sortDir);
+    qs.set('page', String(params.page ?? 0));
+    qs.set('size', String(params.size ?? 20));
+    const res = await apiFetch(`/api/admin/users?${qs.toString()}`);
+    if (!res.ok) throw new Error(await parseErrorMessage(res, 'Unable to load users.'));
+    return res.json();
+  }
+
+  static async createAdminUser(payload: {
+    firstName: string;
+    lastName: string;
+    email: string;
+    phoneNumber: string;
+    role: string;
+    organization?: string;
+  }): Promise<{ user: User; message: string }> {
+    const res = await apiFetch('/api/admin/users', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) throw new Error(await parseErrorMessage(res, 'Unable to create user account.'));
+    return res.json();
+  }
+
+  static async updateAdminUser(
+    id: string,
+    payload: { firstName: string; lastName: string; phoneNumber: string; organization?: string }
+  ): Promise<User> {
+    const res = await apiFetch(`/api/admin/users/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) throw new Error(await parseErrorMessage(res, 'Unable to update user.'));
+    return res.json();
+  }
+
+  static async assignUserRole(id: string, role: string): Promise<User> {
+    const res = await apiFetch(`/api/admin/users/${id}/role`, {
+      method: 'PATCH',
+      body: JSON.stringify({ role })
+    });
+    if (!res.ok) throw new Error(await parseErrorMessage(res, 'Unable to assign role.'));
+    return res.json();
+  }
+
+  static async updateUserStatus(id: string, status: AccountStatus, reason?: string): Promise<User> {
+    const res = await apiFetch(`/api/admin/users/${id}/status`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status, reason })
+    });
+    if (!res.ok) throw new Error(await parseErrorMessage(res, 'Unable to update account status.'));
+    return res.json();
+  }
+
+  static async softDeleteUser(id: string): Promise<void> {
+    const res = await apiFetch(`/api/admin/users/${id}`, { method: 'DELETE' });
+    if (!res.ok) throw new Error(await parseErrorMessage(res, 'Unable to deactivate user.'));
+  }
+
+  static async fetchRoles(): Promise<RoleDefinition[]> {
+    const res = await apiFetch('/api/admin/roles');
+    if (!res.ok) throw new Error(await parseErrorMessage(res, 'Unable to fetch roles.'));
+    return res.json();
+  }
+
+  static async createRole(payload: { roleName: string; description: string; permissions: string[] }): Promise<RoleDefinition> {
+    const res = await apiFetch('/api/admin/roles', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) throw new Error(await parseErrorMessage(res, 'Unable to create role.'));
+    return res.json();
+  }
+
+  static async updateRolePermissions(roleId: string, permissions: string[]): Promise<RoleDefinition> {
+    const res = await apiFetch(`/api/admin/roles/${roleId}/permissions`, {
+      method: 'PUT',
+      body: JSON.stringify({ permissions })
+    });
+    if (!res.ok) throw new Error(await parseErrorMessage(res, 'Unable to update role permissions.'));
+    return res.json();
+  }
+
+  static async fetchPermissions(): Promise<PermissionDefinition[]> {
+    const res = await apiFetch('/api/admin/permissions');
+    if (!res.ok) throw new Error(await parseErrorMessage(res, 'Unable to fetch permissions.'));
+    return res.json();
+  }
+
+  static async fetchAuditLogs(search?: string): Promise<AuditLogEntry[]> {
+    const qs = search ? `?search=${encodeURIComponent(search)}` : '';
+    const res = await apiFetch(`/api/admin/audit-logs${qs}`);
+    if (!res.ok) throw new Error(await parseErrorMessage(res, 'Unable to fetch audit logs.'));
+    return res.json();
+  }
+
+  static async fetchAdminSettings(): Promise<{
+    queueRules: QueueRuleConfig;
+    slaRules: SlaRuleConfig;
+    securityPolicy: SecurityPolicyConfig;
+  }> {
+    const res = await apiFetch('/api/admin/settings');
+    if (!res.ok) throw new Error(await parseErrorMessage(res, 'Unable to load settings.'));
+    return res.json();
+  }
+
+  static async updateAdminSettings(payload: {
+    queueRules?: QueueRuleConfig;
+    slaRules?: SlaRuleConfig;
+    securityPolicy?: SecurityPolicyConfig;
+  }): Promise<void> {
+    const res = await apiFetch('/api/admin/settings', {
+      method: 'PUT',
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) throw new Error(await parseErrorMessage(res, 'Unable to save settings.'));
+  }
+
+  // ============================================================
+  // CLINICAL AUTHORIZATION APIs
+  // ============================================================
+
+  static async fetchAuthorizations(): Promise<PriorAuthorization[]> {
+    const res = await apiFetch('/api/authorizations');
+    if (!res.ok) throw new Error(await parseErrorMessage(res, 'Unable to load authorizations.'));
+    return res.json();
+  }
+
+  static async createAuthorizationApi(record: PriorAuthorization): Promise<PriorAuthorization> {
+    const res = await apiFetch('/api/authorizations', {
+      method: 'POST',
+      body: JSON.stringify(record)
+    });
+    if (!res.ok) throw new Error(await parseErrorMessage(res, 'Unable to create authorization.'));
+    return res.json();
+  }
+
+  static async updateAuthorizationApi(id: string, record: Partial<PriorAuthorization>): Promise<PriorAuthorization> {
+    const res = await apiFetch(`/api/authorizations/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(record)
+    });
+    if (!res.ok) throw new Error(await parseErrorMessage(res, 'Unable to update authorization.'));
+    return res.json();
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "AuthFlow AI - Prior Authorization Platform",
+  "description": "Intelligent Prior Authorization & Smart Queue Platform with AI-assisted document verification, SLA monitoring, and role-based workflows.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
