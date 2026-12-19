@@ -18,6 +18,7 @@ import {
   sendEmailMessage,
   type VerifiedGoogleIdentity
 } from './server/messaging.ts';
+import { inspectDatabaseSchema } from './server/schemaInspector.ts';
 
 dotenv.config();
 
@@ -2462,6 +2463,20 @@ export async function createApp(options?: {
     );
 
     return res.json(updated);
+  });
+
+  // Admin-only live database schema & ERD introspection endpoint (viva inspection)
+  app.get('/api/admin/schema', authenticateToken, requireRole('ADMIN'), async (_req: AuthedRequest, res) => {
+    try {
+      const snapshot = await inspectDatabaseSchema(db);
+      return res.json(snapshot);
+    } catch (error) {
+      console.error('Database schema inspection failed:', error);
+      return res.status(500).json({
+        error: 'Internal Server Error',
+        message: 'Unable to inspect live database schema.'
+      });
+    }
   });
 
   // ============================================================

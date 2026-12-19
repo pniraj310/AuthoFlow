@@ -13,7 +13,8 @@ import {
   PriorAuthorization,
   QueueRuleConfig,
   SlaRuleConfig,
-  SecurityPolicyConfig
+  SecurityPolicyConfig,
+  DatabaseSchemaSnapshot
 } from '../types';
 
 export const ROLE_DASHBOARD_ROUTES: Record<UserRole, string> = {
@@ -563,6 +564,12 @@ export class AuthService {
       body: JSON.stringify(record)
     });
     if (!res.ok) throw new Error(await parseErrorMessage(res, 'Unable to update authorization.'));
+    return res.json();
+  }
+
+  static async fetchDatabaseSchema(): Promise<DatabaseSchemaSnapshot> {
+    const res = await apiFetch('/api/admin/schema');
+    if (!res.ok) throw new Error(await parseErrorMessage(res, 'Unable to inspect live database schema.'));
     return res.json();
   }
 }

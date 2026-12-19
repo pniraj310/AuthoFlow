@@ -14,6 +14,7 @@ import {
   ShieldCheck,
   KeyRound,
   Settings,
+  Database,
   X
 } from 'lucide-react';
 import { AuthFlowLogo } from './Logo';
@@ -154,6 +155,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <div className="flex items-center gap-3">
                 <Settings className="w-4 h-4 text-slate-400 shrink-0" />
                 <span>Security &amp; Queue Rules</span>
+              </div>
+            </NavLink>
+            <NavLink to="/admin/schema" onClick={handleClose} className={linkClass}>
+              <div className="flex items-center gap-3">
+                <Database className="w-4 h-4 text-slate-400 shrink-0" />
+                <span>Schema &amp; ER Diagram</span>
               </div>
             </NavLink>
           </div>

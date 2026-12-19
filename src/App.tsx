@@ -15,6 +15,7 @@ import { AdminUsersPage } from './pages/admin/AdminUsersPage';
 import { AdminRolesPage } from './pages/admin/AdminRolesPage';
 import { AdminPermissionsPage } from './pages/admin/AdminPermissionsPage';
 import { AdminSettingsPage } from './pages/admin/AdminSettingsPage';
+import { DatabaseSchemaPage } from './pages/admin/DatabaseSchemaPage';
 import { CreateAuthorizationModal } from './pages/doctor/CreateAuthorizationModal';
 import { QueueSettingsModal } from './pages/admin/QueueSettingsModal';
 import { LoginPage } from './pages/auth/LoginPage';
@@ -354,6 +355,14 @@ const AppRoutes: React.FC = () => {
         element={
           <ProtectedRoute allowedRoles={['ADMIN']} {...shellProps}>
             <AdminSettingsPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/admin/schema"
+        element={
+          <ProtectedRoute allowedRoles={['ADMIN']} {...shellProps}>
+            <DatabaseSchemaPage />
           </ProtectedRoute>
         }
       />

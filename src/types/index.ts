@@ -309,3 +309,73 @@ export interface AdminDashboardStats {
     timestamp: string;
   }>;
 }
+
+export type SchemaDomain =
+  | 'Identity & RBAC'
+  | 'Auth & Security'
+  | 'Clinical Core'
+  | 'Governance';
+
+export interface SchemaColumnInfo {
+  name: string;
+  type: string;
+  notNull: boolean;
+  defaultValue: string | null;
+  primaryKeyOrder: number;
+  isPrimaryKey: boolean;
+  isUnique: boolean;
+  isForeignKey: boolean;
+  references?: { table: string; column: string };
+  note: string;
+}
+
+export interface SchemaIndexInfo {
+  name: string;
+  unique: boolean;
+  columns: string[];
+  partial: boolean;
+  sql: string | null;
+}
+
+export interface SchemaForeignKeyDeclared {
+  fromColumn: string;
+  toTable: string;
+  toColumn: string;
+  onUpdate: string;
+  onDelete: string;
+}
+
+export interface SchemaTableInfo {
+  name: string;
+  domain: SchemaDomain;
+  summary: string;
+  rowCount: number;
+  ddl: string;
+  primaryKeys: string[];
+  columns: SchemaColumnInfo[];
+  indexes: SchemaIndexInfo[];
+  declaredForeignKeys: SchemaForeignKeyDeclared[];
+}
+
+export interface SchemaRelationshipInfo {
+  id: string;
+  fromTable: string;
+  fromColumn: string;
+  toTable: string;
+  toColumn: string;
+  cardinality: '1:N' | 'N:1' | 'M:N' | '1:1';
+  label: string;
+  enforcement: 'SQL_FK' | 'APP_ENFORCED';
+  usage: string;
+}
+
+export interface DatabaseSchemaSnapshot {
+  engine: 'sqlite' | 'postgres';
+  databaseLabel: string;
+  foreignKeysPragmaEnabled: boolean | null;
+  journalMode: string | null;
+  declaredSqlForeignKeyCount: number;
+  generatedAt: string;
+  tables: SchemaTableInfo[];
+  relationships: SchemaRelationshipInfo[];
+}
