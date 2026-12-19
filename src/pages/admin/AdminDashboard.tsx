@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useAuthFlow } from '../../context/AuthFlowContext';
 import { AuthService } from '../../services/authService';
+import { UrgentSlaMonitor } from '../../components/dashboard/UrgentSlaMonitor';
 import { AdminDashboardStats } from '../../types';
 import {
   Users,
@@ -30,8 +31,14 @@ import {
 } from 'recharts';
 
 export const AdminDashboard: React.FC = () => {
-  const { authorizations } = useAuthFlow();
+  const { authorizations, setSelectedAuthId } = useAuthFlow();
+  const navigate = useNavigate();
   const [adminStats, setAdminStats] = useState<AdminDashboardStats | null>(null);
+
+  const handleSelectAuth = (id: string) => {
+    setSelectedAuthId(id);
+    navigate('/authorizations');
+  };
 
   useEffect(() => {
     let mounted = true;
@@ -188,6 +195,14 @@ export const AdminDashboard: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* Real-Time Urgent SLA Countdown Monitor */}
+      <UrgentSlaMonitor
+        authorizations={authorizations}
+        onSelectAuthorization={handleSelectAuth}
+        title="Platform SLA Countdown Monitor"
+        maxItems={4}
+      />
 
       {/* Main Clinical Telemetry Charts Row */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

@@ -1,6 +1,7 @@
 import React from 'react';
 import { useAuthFlow } from '../../context/AuthFlowContext';
 import { StatusBadge } from '../../components/common/StatusBadge';
+import { SlaCountdown } from '../../components/common/SlaCountdown';
 import { AuthorizationTimeline } from '../../components/timeline/AuthorizationTimeline';
 import { DocumentUploader } from '../../components/documents/DocumentUploader';
 import { ShieldCheck, Phone, FileText } from 'lucide-react';
@@ -87,6 +88,17 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ onSelectAuth
           </div>
 
           <div className="mt-4">
+            <SlaCountdown
+              variant="banner"
+              deadline={activeAuth.slaDeadline}
+              requestedDate={activeAuth.requestedDate}
+              urgency={activeAuth.urgency}
+              isBreached={activeAuth.slaBreached}
+              isTerminal={['APPROVED', 'DENIED', 'COMPLETED'].includes(activeAuth.status)}
+            />
+          </div>
+
+          <div className="mt-4">
             <AuthorizationTimeline status={activeAuth.status} history={activeAuth.statusHistory} />
           </div>
 
@@ -120,6 +132,7 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ onSelectAuth
                   <th className="py-2.5 px-3">Procedure</th>
                   <th className="py-2.5 px-3">Doctor &amp; Facility</th>
                   <th className="py-2.5 px-3">Status</th>
+                  <th className="py-2.5 px-3">SLA Target</th>
                   <th className="py-2.5 px-3">Requested Date</th>
                   <th className="py-2.5 px-3 text-right">Details</th>
                 </tr>
@@ -131,6 +144,16 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({ onSelectAuth
                     <td className="py-3 px-3 font-medium text-slate-800 truncate max-w-[200px]">{auth.procedureName}</td>
                     <td className="py-3 px-3 text-slate-600">{auth.doctorName} · {auth.hospitalName}</td>
                     <td className="py-3 px-3"><StatusBadge status={auth.status} size="sm" /></td>
+                    <td className="py-3 px-3">
+                      <SlaCountdown
+                        deadline={auth.slaDeadline}
+                        requestedDate={auth.requestedDate}
+                        urgency={auth.urgency}
+                        isBreached={auth.slaBreached}
+                        isTerminal={['APPROVED', 'DENIED', 'COMPLETED'].includes(auth.status)}
+                        variant="compact"
+                      />
+                    </td>
                     <td className="py-3 px-3 text-slate-500">{new Date(auth.requestedDate).toLocaleDateString()}</td>
                     <td className="py-3 px-3 text-right">
                       <button

@@ -2,6 +2,7 @@ import React from 'react';
 import { useAuthFlow } from '../../context/AuthFlowContext';
 import { StatusBadge } from '../../components/common/StatusBadge';
 import { SlaCountdown } from '../../components/common/SlaCountdown';
+import { UrgentSlaMonitor } from '../../components/dashboard/UrgentSlaMonitor';
 import { Building2, Calendar, CheckCircle2, Clock, AlertTriangle } from 'lucide-react';
 
 interface HospitalDashboardProps {
@@ -58,6 +59,14 @@ export const HospitalDashboard: React.FC<HospitalDashboardProps> = ({ onSelectAu
           </div>
         </div>
       </div>
+
+      {/* Live Urgent SLA Countdown Monitor */}
+      <UrgentSlaMonitor
+        authorizations={authorizations}
+        onSelectAuthorization={onSelectAuthorization}
+        title="Pending Authorization SLA Monitor"
+        maxItems={4}
+      />
 
       {/* Action Required: Approved Cases Awaiting Scheduling */}
       <div className="bg-white rounded-xl border border-slate-200 p-6 shadow-2xs">

@@ -3,6 +3,7 @@ import { useAuthFlow } from '../../context/AuthFlowContext';
 import { StatusBadge } from '../../components/common/StatusBadge';
 import { PriorityBadge } from '../../components/common/PriorityBadge';
 import { SlaCountdown } from '../../components/common/SlaCountdown';
+import { UrgentSlaMonitor } from '../../components/dashboard/UrgentSlaMonitor';
 import { PriorityLevel, UrgencyTier } from '../../types';
 import { 
   Layers, 
@@ -243,6 +244,14 @@ export const SmartQueueView: React.FC<SmartQueueViewProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Real-Time Urgent SLA Countdown Monitor */}
+      <UrgentSlaMonitor
+        authorizations={authorizations}
+        onSelectAuthorization={onSelectAuthorization}
+        title="Urgent Prior Authorization SLA Monitor"
+        maxItems={5}
+      />
 
       {/* SLA Countdown & Queue Volume Analytics Section */}
       <div className="bg-white rounded-xl border border-slate-200 p-6 shadow-2xs space-y-5">
@@ -618,6 +627,8 @@ export const SmartQueueView: React.FC<SmartQueueViewProps> = ({
                     <td className="py-3.5 px-4 whitespace-nowrap">
                       <SlaCountdown
                         deadline={item.slaDeadline}
+                        requestedDate={item.requestedDate}
+                        urgency={item.urgency}
                         isBreached={item.slaBreached}
                         isTerminal={['APPROVED', 'DENIED', 'COMPLETED'].includes(item.status)}
                       />
@@ -686,8 +697,11 @@ export const SmartQueueView: React.FC<SmartQueueViewProps> = ({
                     <StatusBadge status={item.status} size="sm" />
                     <SlaCountdown
                       deadline={item.slaDeadline}
+                      requestedDate={item.requestedDate}
+                      urgency={item.urgency}
                       isBreached={item.slaBreached}
                       isTerminal={['APPROVED', 'DENIED', 'COMPLETED'].includes(item.status)}
+                      variant="compact"
                     />
                   </div>
 

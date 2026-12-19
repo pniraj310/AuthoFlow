@@ -457,8 +457,10 @@ async function initializeSchemaAndSeedMetadata(db: DbAdapter): Promise<void> {
     );
   }
 
-  // Optional environment-configured initial administrator email for Google OAuth bootstrap
-  const envAdminEmail = process.env.ADMIN_INITIAL_EMAIL?.trim().toLowerCase();
+  // Initial administrator email for Google OAuth / Email OTP bootstrap
+  // Defaults to the dedicated platform administrator mailbox; never deletes or auto-promotes existing users.
+  const DEFAULT_ADMIN_EMAIL = 'authflowai.platform@gmail.com';
+  const envAdminEmail = process.env.ADMIN_INITIAL_EMAIL?.trim().toLowerCase() || DEFAULT_ADMIN_EMAIL;
   if (envAdminEmail) {
     const activeAdmin = await db.queryOne<{ cnt: number }>(
       "SELECT COUNT(*) AS cnt FROM users WHERE role = 'ADMIN' AND status = 'ACTIVE' AND deleted_at IS NULL"

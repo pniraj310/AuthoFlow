@@ -115,13 +115,28 @@ export const AuthorizationReviewDetail: React.FC = () => {
           <div className="flex items-center gap-4 text-xs">
             <div className="flex flex-col items-start lg:items-end">
               <span className="text-slate-400 font-medium">SLA Resolution Target</span>
-              <SlaCountdown
-                deadline={selectedAuth.slaDeadline}
-                isBreached={selectedAuth.slaBreached}
-                isTerminal={isTerminal}
-              />
+              <span className="font-mono tabular-nums font-semibold text-slate-700 mt-0.5">
+                {new Date(selectedAuth.slaDeadline).toLocaleString([], {
+                  month: 'short',
+                  day: 'numeric',
+                  hour: '2-digit',
+                  minute: '2-digit'
+                })}
+              </span>
             </div>
           </div>
+        </div>
+
+        {/* Real-Time SLA Countdown Banner */}
+        <div className="mt-4">
+          <SlaCountdown
+            variant="banner"
+            deadline={selectedAuth.slaDeadline}
+            requestedDate={selectedAuth.requestedDate}
+            urgency={selectedAuth.urgency}
+            isBreached={selectedAuth.slaBreached}
+            isTerminal={isTerminal}
+          />
         </div>
 
         {/* Demographics & Provider Grid */}

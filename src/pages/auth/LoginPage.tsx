@@ -288,7 +288,7 @@ export const LoginPage: React.FC = () => {
                     required
                     value={adminEmail}
                     onChange={(e) => setAdminEmail(e.target.value)}
-                    placeholder="admin@organization.com"
+                    placeholder="authflowai.platform@gmail.com"
                     className="w-full pl-9 pr-3 py-2.5 text-xs rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-teal-500"
                   />
                 </div>

@@ -3,6 +3,7 @@ import { useAuthFlow } from '../../context/AuthFlowContext';
 import { StatusBadge } from '../../components/common/StatusBadge';
 import { PriorityBadge } from '../../components/common/PriorityBadge';
 import { SlaCountdown } from '../../components/common/SlaCountdown';
+import { UrgentSlaMonitor } from '../../components/dashboard/UrgentSlaMonitor';
 import { 
   Users, 
   Clock, 
@@ -76,6 +77,14 @@ export const DoctorDashboard: React.FC<DoctorDashboardProps> = ({ onOpenCreateMo
         </div>
       )}
 
+      {/* Live Urgent SLA Countdown Monitor */}
+      <UrgentSlaMonitor
+        authorizations={authorizations}
+        onSelectAuthorization={onSelectAuthorization}
+        title="Active SLA Deadlines"
+        maxItems={4}
+      />
+
       {/* Recent Prior Authorizations Grid */}
       <div className="bg-white rounded-xl border border-slate-200 shadow-2xs overflow-hidden">
         <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
@@ -134,6 +143,8 @@ export const DoctorDashboard: React.FC<DoctorDashboardProps> = ({ onOpenCreateMo
                   <td className="py-3.5 px-4 whitespace-nowrap">
                     <SlaCountdown
                       deadline={auth.slaDeadline}
+                      requestedDate={auth.requestedDate}
+                      urgency={auth.urgency}
                       isBreached={auth.slaBreached}
                       isTerminal={['APPROVED', 'DENIED', 'COMPLETED'].includes(auth.status)}
                     />
@@ -186,8 +197,11 @@ export const DoctorDashboard: React.FC<DoctorDashboardProps> = ({ onOpenCreateMo
               <div className="flex items-center justify-between pt-2 border-t border-slate-100 gap-2">
                 <SlaCountdown
                   deadline={auth.slaDeadline}
+                  requestedDate={auth.requestedDate}
+                  urgency={auth.urgency}
                   isBreached={auth.slaBreached}
                   isTerminal={['APPROVED', 'DENIED', 'COMPLETED'].includes(auth.status)}
+                  variant="compact"
                 />
                 <button
                   onClick={(e) => {

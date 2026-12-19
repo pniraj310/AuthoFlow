@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import nodemailer from 'nodemailer';
+import nodemailer, { type Transporter } from 'nodemailer';
 import { OAuth2Client } from 'google-auth-library';
 
 export interface VerifiedGoogleIdentity {
@@ -64,6 +64,43 @@ export function verifyOtpHash(expectedHash: string, candidateHash: string): bool
   return crypto.timingSafeEqual(a, b);
 }
 
+let cachedTransporter: Transporter | null = null;
+let cachedTransporterKey: string | null = null;
+
+export const DEFAULT_PLATFORM_EMAIL = 'authflowai.platform@gmail.com';
+export const DEFAULT_EMAIL_SENDER = `AuthFlow AI <${DEFAULT_PLATFORM_EMAIL}>`;
+
+function resolveSmtpConfig() {
+  const host = process.env.SMTP_HOST!.trim();
+  const port = Number(process.env.SMTP_PORT || 587);
+  const secure = process.env.SMTP_SECURE === 'true' || port === 465;
+  const user = process.env.SMTP_USER!.trim();
+  const rawPass = process.env.SMTP_PASS!.trim();
+  // Gmail displays 16-character App Passwords in space-separated groups of four
+  const pass = host.toLowerCase() === 'smtp.gmail.com' ? rawPass.replace(/\s+/g, '') : rawPass;
+  const rawFrom = process.env.SMTP_FROM?.trim();
+  const from = rawFrom
+    ? rawFrom.includes('<')
+      ? rawFrom
+      : `AuthFlow AI <${rawFrom}>`
+    : `AuthFlow AI <${user || DEFAULT_PLATFORM_EMAIL}>`;
+  return { host, port, secure, user, pass, from };
+}
+
+function getSmtpTransporter(config: ReturnType<typeof resolveSmtpConfig>): Transporter {
+  const key = `${config.host}:${config.port}:${config.secure}:${config.user}:${config.pass}`;
+  if (!cachedTransporter || cachedTransporterKey !== key) {
+    cachedTransporter = nodemailer.createTransport({
+      host: config.host,
+      port: config.port,
+      secure: config.secure,
+      auth: { user: config.user, pass: config.pass }
+    });
+    cachedTransporterKey = key;
+  }
+  return cachedTransporter;
+}
+
 export async function sendEmailMessage(params: {
   to: string;
   subject: string;
@@ -74,22 +111,11 @@ export async function sendEmailMessage(params: {
     throw new Error('SMTP_NOT_CONFIGURED');
   }
 
-  const host = process.env.SMTP_HOST!.trim();
-  const port = Number(process.env.SMTP_PORT || 587);
-  const secure = process.env.SMTP_SECURE === 'true' || port === 465;
-  const user = process.env.SMTP_USER!.trim();
-  const pass = process.env.SMTP_PASS!.trim();
-  const from = process.env.SMTP_FROM?.trim() || user;
-
-  const transporter = nodemailer.createTransport({
-    host,
-    port,
-    secure,
-    auth: { user, pass }
-  });
+  const config = resolveSmtpConfig();
+  const transporter = getSmtpTransporter(config);
 
   await transporter.sendMail({
-    from,
+    from: config.from,
     to: params.to,
     subject: params.subject,
     text: params.text,

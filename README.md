@@ -170,3 +170,47 @@ docker-compose up -d
 # FastAPI Microservice: http://localhost:8000/docs
 # PostgreSQL Database: localhost:5432 (authflow)
 ```
+
+---
+
+## 8. Authentication, Email OTP & Deployment Configuration
+
+AuthFlow AI supports **Google Sign-In (Google Identity Services ID-token flow)**, **6-digit Email OTP** (5-minute expiry, 60-second resend cooldown, max 5 attempts, HMAC-SHA256 hashed, single-use), and **email/password auth**. All secrets remain strictly server-side; never commit `.env` or place private keys in `VITE_*` variables.
+
+### Required Environment Variables (`.env.example`)
+- **Admin bootstrap (server-only):** `ADMIN_INITIAL_EMAIL` (defaults to `authflowai.platform@gmail.com` when zero active admins exist), `ADMIN_INITIAL_FIRST_NAME`, `ADMIN_INITIAL_LAST_NAME`
+- **Gmail SMTP (server-only):** `SMTP_HOST=smtp.gmail.com`, `SMTP_PORT=465`, `SMTP_SECURE=true`, `SMTP_USER=authflowai.platform@gmail.com`, `SMTP_PASS` (16-character Gmail App Password), `SMTP_FROM="AuthFlow AI <authflowai.platform@gmail.com>"`
+- **Signing secrets (server-only):** `JWT_SECRET` (32+ chars; required in production), `OTP_HMAC_SECRET` (32+ chars; falls back to `JWT_SECRET` if blank)
+- **Google OAuth:** `GOOGLE_CLIENT_ID` (server-side audience check), `GOOGLE_CLIENT_SECRET` (server-only; optional unless `/api/auth/google/callback` is mounted), `GOOGLE_REDIRECT_URI` (optional; only for code flow), `VITE_GOOGLE_CLIENT_ID` (public client ID fallback for Vite frontend)
+- **Origins / links:** `ALLOWED_ORIGINS` (comma-separated CORS allowlist), `APP_BASE_URL` (base URL used in verification and password-reset emails)
+
+### Deployment-Specific Setup
+
+1. **Localhost (`http://localhost:3000`)**
+   - Copy `.env.example` to `.env` and fill in `SMTP_PASS`, `OTP_HMAC_SECRET`, `JWT_SECRET`, `GOOGLE_CLIENT_ID`, and `VITE_GOOGLE_CLIENT_ID`.
+   - Set `ALLOWED_ORIGINS=http://localhost:3000` and `APP_BASE_URL=http://localhost:3000`.
+   - Google Cloud Console → **Authorized JavaScript origins:** add `http://localhost:3000`.
+   - Optional code-flow redirect URI (only if you mount `/api/auth/google/callback`): `http://localhost:3000/api/auth/google/callback`.
+
+2. **Google AI Studio (Preview & Shared App)**
+   - Configure all server-only secrets (`ADMIN_INITIAL_EMAIL`, `SMTP_*`, `OTP_HMAC_SECRET`, `JWT_SECRET`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `VITE_GOOGLE_CLIENT_ID`) in **Settings → Secrets**.
+   - Set `ALLOWED_ORIGINS` to include both AI Studio URLs:
+     - `https://ais-dev-6qy4e5pbc3ibnwougzqimi-25020090823.asia-southeast1.run.app`
+     - `https://ais-pre-6qy4e5pbc3ibnwougzqimi-25020090823.asia-southeast1.run.app`
+   - Google Cloud Console → **Authorized JavaScript origins:** add both URLs above.
+   - Optional code-flow redirect URI (if mounted later): `https://<your-ai-studio-url>/api/auth/google/callback`.
+
+3. **Vercel (Frontend) + Separate Node.js Backend Host**
+   - This app's backend runs as an Express server (`server.ts`), not Vercel serverless routes.
+   - In **Vercel Project Settings → Environment Variables**, set only public frontend variables: `VITE_GOOGLE_CLIENT_ID` and `VITE_API_URL` (pointing to your backend origin). Never put `SMTP_PASS`, `OTP_HMAC_SECRET`, `JWT_SECRET`, or `GOOGLE_CLIENT_SECRET` in Vercel frontend builds.
+   - On your **backend host**, configure `SMTP_*`, `ADMIN_INITIAL_*`, `OTP_HMAC_SECRET`, `JWT_SECRET`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` (if needed), `APP_BASE_URL=https://<your-vercel-app>.vercel.app`, and include `https://<your-vercel-app>.vercel.app` in `ALLOWED_ORIGINS`.
+   - Google Cloud Console → **Authorized JavaScript origins:** add `https://<your-vercel-app>.vercel.app`.
+   - Optional code-flow redirect URI (if mounted later): `https://<your-backend-host>/api/auth/google/callback`.
+
+### Manual Testing Checklist
+1. Confirm `GET /api/auth/config` returns `smtpConfigured: true` and your public `googleClientId`.
+2. Sign in with **Email OTP** using an active, verified account; confirm the email arrives with `From: AuthFlow AI <authflowai.platform@gmail.com>`, the 6-digit code expires in 5 minutes, rejects reuse, and locks after 5 invalid attempts.
+3. Request **Email Verification** / **Forgot Password** emails and confirm the same sender header and working link host (`APP_BASE_URL`).
+4. Test **Google Sign-In** on each deployed origin and verify the backend validates the ID token and issues a session.
+5. Sign in with the configured admin email and confirm `ADMIN` role access to `/admin/dashboard` and `/admin/schema`.
+
