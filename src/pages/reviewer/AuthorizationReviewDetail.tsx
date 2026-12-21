@@ -1,5 +1,7 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { useAuthFlow } from '../../context/AuthFlowContext';
+import { AuthService } from '../../services/authService';
+import { DocumentCategory, DocumentRequestRecord } from '../../types';
 import { StatusBadge } from '../../components/common/StatusBadge';
 import { PriorityBadge } from '../../components/common/PriorityBadge';
 import { SlaCountdown } from '../../components/common/SlaCountdown';
@@ -7,20 +9,23 @@ import { AuthorizationTimeline } from '../../components/timeline/AuthorizationTi
 import { AiVerificationCard } from '../../components/ai/AiVerificationCard';
 import { AiConfidenceVisualization } from '../../components/ai/AiConfidenceVisualization';
 import { DocumentUploader } from '../../components/documents/DocumentUploader';
-import { 
-  CheckCircle2, 
-  XCircle, 
-  HelpCircle, 
-  Send, 
-  Calendar, 
-  RotateCcw, 
-  FileText, 
-  User, 
-  Hospital, 
-  Shield, 
+import {
+  CheckCircle2,
+  XCircle,
+  HelpCircle,
+  Send,
+  Calendar,
+  RotateCcw,
+  FileText,
+  User,
+  Hospital,
+  Shield,
   AlertCircle,
   Clock,
-  Sparkles
+  Sparkles,
+  FilePlus2,
+  Loader2,
+  X
 } from 'lucide-react';
 
 export const AuthorizationReviewDetail: React.FC = () => {
@@ -51,6 +56,37 @@ export const AuthorizationReviewDetail: React.FC = () => {
   const [showAppealModal, setShowAppealModal] = useState(false);
 
   const [isAiLoading, setIsAiLoading] = useState(false);
+
+  // Module 12: Additional Document Requests state
+  const [docRequests, setDocRequests] = useState<DocumentRequestRecord[]>([]);
+  const [showDocRequestModal, setShowDocRequestModal] = useState(false);
+  const [docReqBusy, setDocReqBusy] = useState(false);
+  const [docReqFeedback, setDocReqFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [docReqForm, setDocReqForm] = useState({
+    documentName: '',
+    category: 'DIAGNOSIS_REPORT' as DocumentCategory,
+    reason: '',
+    instructions: '',
+    dueDate: '',
+    assignedEmail: ''
+  });
+
+  const canRequestDocuments = ['DOCTOR', 'INSURANCE_REVIEWER', 'HOSPITAL_STAFF', 'ADMIN'].includes(currentRole);
+
+  const loadDocRequests = useCallback(async (authId: string) => {
+    try {
+      const list = await AuthService.fetchDocumentRequests({ authorizationId: authId });
+      setDocRequests(list);
+    } catch {
+      setDocRequests([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (selectedAuth?.id) {
+      void loadDocRequests(selectedAuth.id);
+    }
+  }, [selectedAuth?.id, loadDocRequests]);
 
   if (!selectedAuth) {
     return (
@@ -90,6 +126,51 @@ export const AuthorizationReviewDetail: React.FC = () => {
     appealDenial(selectedAuth.id, appealReason);
     setShowAppealModal(false);
     setAppealReason('');
+  };
+
+  const handleSubmitDocRequest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!docReqForm.documentName.trim() || !docReqForm.reason.trim()) return;
+    setDocReqBusy(true);
+    setDocReqFeedback(null);
+    try {
+      const created = await AuthService.createDocumentRequest(selectedAuth.id, {
+        documentName: docReqForm.documentName.trim(),
+        category: docReqForm.category,
+        reason: docReqForm.reason.trim(),
+        instructions: docReqForm.instructions.trim() || undefined,
+        dueDate: docReqForm.dueDate || null,
+        assignedEmail: docReqForm.assignedEmail.trim() || null
+      });
+      setShowDocRequestModal(false);
+      setDocReqForm({
+        documentName: '',
+        category: 'DIAGNOSIS_REPORT',
+        reason: '',
+        instructions: '',
+        dueDate: '',
+        assignedEmail: ''
+      });
+      setDocReqFeedback({
+        type: 'success',
+        text: `Document request "${created.documentName}" saved${created.emailStatus ? ` (email: ${created.emailStatus})` : ''}.`
+      });
+      await loadDocRequests(selectedAuth.id);
+    } catch (err: any) {
+      setDocReqFeedback({ type: 'error', text: err.message || 'Unable to create document request.' });
+    } finally {
+      setDocReqBusy(false);
+    }
+  };
+
+  const handleCancelDocRequest = async (requestId: string) => {
+    try {
+      await AuthService.cancelDocumentRequest(requestId);
+      setDocReqFeedback({ type: 'success', text: 'Document request cancelled.' });
+      await loadDocRequests(selectedAuth.id);
+    } catch (err: any) {
+      setDocReqFeedback({ type: 'error', text: err.message || 'Unable to cancel document request.' });
+    }
   };
 
   const isTerminal = ['APPROVED', 'DENIED', 'COMPLETED'].includes(selectedAuth.status);
@@ -214,6 +295,21 @@ export const AuthorizationReviewDetail: React.FC = () => {
             </button>
           )}
 
+          {/* Module 12: Request Additional Documents */}
+          {canRequestDocuments && (
+            <button
+              type="button"
+              onClick={() => {
+                setDocReqFeedback(null);
+                setShowDocRequestModal(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-teal-50 hover:bg-teal-100 border border-teal-200 text-teal-800 rounded-lg text-xs font-semibold transition-colors cursor-pointer"
+            >
+              <FilePlus2 className="w-3.5 h-3.5" />
+              <span>Request Additional Documents</span>
+            </button>
+          )}
+
           {/* Reviewer Decisions */}
           {(currentRole === 'INSURANCE_REVIEWER' || currentRole === 'ADMIN') && 
            ['UNDER_REVIEW', 'READY_FOR_REVIEW', 'RESUBMITTED'].includes(selectedAuth.status) && (
@@ -278,6 +374,77 @@ export const AuthorizationReviewDetail: React.FC = () => {
           )}
         </div>
       </div>
+
+      {docReqFeedback && (
+        <div
+          className={`animate-feedback-pop flex items-start gap-2.5 p-3.5 rounded-xl border text-sm ${
+            docReqFeedback.type === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+              : 'bg-rose-50 border-rose-200 text-rose-800'
+          }`}
+        >
+          {docReqFeedback.type === 'success' ? (
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+          ) : (
+            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+          )}
+          <span>{docReqFeedback.text}</span>
+        </div>
+      )}
+
+      {/* Module 12: Requested Additional Documents Panel */}
+      {docRequests.length > 0 && (
+        <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-2xs space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+              <FilePlus2 className="w-4 h-4 text-teal-600" />
+              <span>Requested Additional Documents ({docRequests.length})</span>
+            </h3>
+          </div>
+          <div className="space-y-2.5">
+            {docRequests.map(req => (
+              <div
+                key={req.id}
+                className="p-3.5 rounded-lg border border-slate-200 bg-slate-50/70 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
+              >
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold text-sm text-slate-900">{req.documentName}</span>
+                    <span
+                      className={`px-2 py-0.5 rounded-md text-xs font-semibold border ${
+                        req.status === 'FULFILLED'
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                          : req.status === 'CANCELLED'
+                          ? 'bg-slate-100 border-slate-200 text-slate-600'
+                          : 'bg-amber-50 border-amber-200 text-amber-800'
+                      }`}
+                    >
+                      {req.status}
+                    </span>
+                    <span className="text-xs text-slate-500">{req.category.replace(/_/g, ' ')}</span>
+                  </div>
+                  <p className="text-xs text-slate-600">{req.reason}</p>
+                  {req.instructions && <p className="text-xs text-slate-500 italic">Instructions: {req.instructions}</p>}
+                  <div className="text-xs text-slate-500 flex flex-wrap gap-3">
+                    <span>Requested by {req.requestedByName}</span>
+                    {req.dueDate && <span>Due: {req.dueDate}</span>}
+                    {req.assignedEmail && <span>Recipient: {req.assignedEmail}</span>}
+                  </div>
+                </div>
+                {req.status === 'PENDING' && canRequestDocuments && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCancelDocRequest(req.id)}
+                    className="self-start sm:self-center px-3 py-1.5 text-xs font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Two Column Layout: Clinical & AI Verification */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -378,8 +545,8 @@ export const AuthorizationReviewDetail: React.FC = () => {
 
       {/* Denial Reason Modal */}
       {showDenyModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
-          <div className="w-full max-w-md bg-white rounded-2xl p-6 shadow-2xl border border-slate-200">
+        <div className="animate-backdrop-enter fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
+          <div className="animate-modal-enter w-full max-w-md bg-white rounded-2xl p-6 shadow-2xl border border-slate-200">
             <h3 className="text-base font-bold text-slate-900 mb-2">Denial of Authorization</h3>
             <p className="text-xs text-slate-500 mb-4">
               Enter clinical rationale for denial per payer coverage policy guidelines. Reason will be recorded in audit log.
@@ -412,8 +579,8 @@ export const AuthorizationReviewDetail: React.FC = () => {
 
       {/* Request Additional Info Modal */}
       {showInfoModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
-          <div className="w-full max-w-md bg-white rounded-2xl p-6 shadow-2xl border border-slate-200">
+        <div className="animate-backdrop-enter fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
+          <div className="animate-modal-enter w-full max-w-md bg-white rounded-2xl p-6 shadow-2xl border border-slate-200">
             <h3 className="text-base font-bold text-slate-900 mb-2">Request Additional Clinical Info</h3>
             <p className="text-xs text-slate-500 mb-4">
               Specify the missing records or clinical clarifications required from the provider.
@@ -446,8 +613,8 @@ export const AuthorizationReviewDetail: React.FC = () => {
 
       {/* Schedule Treatment Modal */}
       {showScheduleModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
-          <div className="w-full max-w-md bg-white rounded-2xl p-6 shadow-2xl border border-slate-200">
+        <div className="animate-backdrop-enter fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
+          <div className="animate-modal-enter w-full max-w-md bg-white rounded-2xl p-6 shadow-2xl border border-slate-200">
             <h3 className="text-base font-bold text-slate-900 mb-2">Schedule Authorized Treatment</h3>
             <p className="text-xs text-slate-500 mb-4">
               Coordinate procedure date with hospital surgical suite and patient.
@@ -481,8 +648,8 @@ export const AuthorizationReviewDetail: React.FC = () => {
 
       {/* Appeal Denial Modal */}
       {showAppealModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
-          <div className="w-full max-w-md bg-white rounded-2xl p-6 shadow-2xl border border-slate-200">
+        <div className="animate-backdrop-enter fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
+          <div className="animate-modal-enter w-full max-w-md bg-white rounded-2xl p-6 shadow-2xl border border-slate-200">
             <h3 className="text-base font-bold text-slate-900 mb-2">Formal Medical Necessity Appeal</h3>
             <p className="text-xs text-slate-500 mb-4">
               Provide peer-to-peer rebuttal justification and counter-evidence for reconsideration.
@@ -510,6 +677,126 @@ export const AuthorizationReviewDetail: React.FC = () => {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Module 12: Request Additional Documents Modal */}
+      {showDocRequestModal && (
+        <div className="animate-backdrop-enter fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
+          <form
+            onSubmit={handleSubmitDocRequest}
+            className="animate-modal-enter w-full max-w-lg bg-white rounded-2xl p-6 shadow-2xl border border-slate-200 space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">Request Additional Documents</h3>
+                <p className="text-xs text-slate-500 mt-0.5">Case {selectedAuth.paNumber} — {selectedAuth.procedureName}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowDocRequestModal(false)}
+                className="p-1 text-slate-400 hover:text-slate-700 rounded-lg cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Requested Document Name</label>
+                <input
+                  type="text"
+                  required
+                  value={docReqForm.documentName}
+                  onChange={e => setDocReqForm({ ...docReqForm, documentName: e.target.value })}
+                  placeholder="e.g., Updated Physical Therapy Progress Notes"
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white text-slate-900"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Category</label>
+                  <select
+                    value={docReqForm.category}
+                    onChange={e => setDocReqForm({ ...docReqForm, category: e.target.value as DocumentCategory })}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white text-slate-900"
+                  >
+                    <option value="PRESCRIPTION">Prescription</option>
+                    <option value="DIAGNOSIS_REPORT">Diagnosis Report</option>
+                    <option value="LAB_REPORT">Lab Report</option>
+                    <option value="IMAGING_REPORT">Imaging Report</option>
+                    <option value="INSURANCE_CARD">Insurance Card</option>
+                    <option value="DOCTOR_REFERRAL">Doctor Referral</option>
+                    <option value="CLINICAL_JUSTIFICATION">Clinical Justification</option>
+                    <option value="OTHER_SUPPORTING_DOCUMENT">Other Supporting Document</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Optional Due Date</label>
+                  <input
+                    type="date"
+                    value={docReqForm.dueDate}
+                    onChange={e => setDocReqForm({ ...docReqForm, dueDate: e.target.value })}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white text-slate-900"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Reason for Request</label>
+                <textarea
+                  rows={2}
+                  required
+                  value={docReqForm.reason}
+                  onChange={e => setDocReqForm({ ...docReqForm, reason: e.target.value })}
+                  placeholder="Explain why this supporting document is required for review."
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white text-slate-900"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Upload Instructions (Optional)</label>
+                <textarea
+                  rows={2}
+                  value={docReqForm.instructions}
+                  onChange={e => setDocReqForm({ ...docReqForm, instructions: e.target.value })}
+                  placeholder="e.g., Ensure signed PDF is clear and legible without unnecessary sensitive attachments."
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white text-slate-900"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Recipient Email Override (Optional)</label>
+                <input
+                  type="email"
+                  value={docReqForm.assignedEmail}
+                  onChange={e => setDocReqForm({ ...docReqForm, assignedEmail: e.target.value })}
+                  placeholder="Leave blank to notify the assigned patient/clinician automatically"
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white text-slate-900"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setShowDocRequestModal(false)}
+                className="px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={docReqBusy}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-teal-600 hover:bg-teal-700 rounded-lg disabled:opacity-60 cursor-pointer"
+              >
+                {docReqBusy && <Loader2 className="w-4 h-4 animate-spin" />}
+                <span>Send Document Request</span>
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

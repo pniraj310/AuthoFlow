@@ -57,6 +57,8 @@ export interface User {
   emailVerifiedAt?: string | null;
   googleLinked?: boolean;
   mustChangePassword?: boolean;
+  showWelcome?: boolean;
+  welcomeShownAt?: string | null;
   permissions?: string[];
   createdAt?: string;
   lastLoginAt?: string | null;
@@ -216,13 +218,20 @@ export interface SecurityPolicyConfig {
 export interface AppNotification {
   id: string;
   userId?: string;
-  targetRole?: UserRole;
+  targetRole?: UserRole | 'ALL' | string;
   title: string;
   message: string;
   type: 'STATUS_UPDATE' | 'ACTION_REQUIRED' | 'SLA_WARNING' | 'SYSTEM_ALERT';
+  category?: string;
   referencePaNumber?: string;
   isRead: boolean;
+  readAt?: string | null;
   createdAt: string;
+}
+
+export interface NotificationListResponse {
+  items: AppNotification[];
+  unreadCount: number;
 }
 
 export interface AuditLogEntry {
@@ -379,3 +388,215 @@ export interface DatabaseSchemaSnapshot {
   tables: SchemaTableInfo[];
   relationships: SchemaRelationshipInfo[];
 }
+
+export interface UserProfileData {
+  id: string;
+  username: string;
+  email: string;
+  firstName: string;
+  lastName: string;
+  fullName: string;
+  role: UserRole;
+  status: AccountStatus;
+  phoneNumber: string;
+  dateOfBirth: string;
+  organization: string;
+  avatarUrl: string | null;
+  insuranceProvider: string;
+  insurancePolicyNumber: string;
+  mrn: string;
+  emailVerified: boolean;
+  googleLinked: boolean;
+  address: string;
+  bio: string;
+  emergencyContact: string;
+  specialization: string;
+  department: string;
+  qualification: string;
+  licenseNumber: string;
+  hospitalContactName: string;
+  hospitalContactPhone: string;
+  hospitalContactEmail: string;
+  adminTitle: string;
+  adminDepartment: string;
+  pendingEmailChange: string | null;
+  emailChangeRequiresVerification?: boolean;
+  message?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface StoredDocumentRecord {
+  id: string;
+  ownerUserId: string;
+  ownerName?: string;
+  authorizationId: string | null;
+  paNumber: string | null;
+  title: string;
+  category: DocumentCategory;
+  originalFileName: string;
+  mimeType: string;
+  fileSizeBytes: number;
+  sha256Hash: string | null;
+  storageProvider: 'GOOGLE_DRIVE' | 'LOCAL_PRIVATE';
+  driveFileId: string | null;
+  driveFolderId: string | null;
+  scanStatus: string;
+  uploadedByUserId: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GoogleIntegrationStatus {
+  provider: 'GOOGLE_DRIVE' | 'GOOGLE_SHEETS';
+  connected: boolean;
+  connectedEmail: string | null;
+  scopes: string[];
+  driveFolderId: string | null;
+  driveFolderName: string | null;
+  driveFolderUrl?: string | null;
+  spreadsheetId: string | null;
+  spreadsheetName?: string | null;
+  spreadsheetUrl: string | null;
+  autoSyncEnabled: boolean;
+  filterDateFrom: string | null;
+  filterDateTo: string | null;
+  lastSyncAt: string | null;
+  lastSyncStatus: string | null;
+  lastSyncSummary: string | null;
+  connectedAt: string;
+  updatedAt: string;
+}
+
+export interface GoogleWorkspaceStatusResponse {
+  drive: GoogleIntegrationStatus | null;
+  sheets: GoogleIntegrationStatus | null;
+}
+
+export interface SheetsSyncResult {
+  spreadsheetId: string;
+  spreadsheetUrl: string;
+  createdCount: number;
+  updatedCount: number;
+  totalRowsExported: number;
+  pendingCount: number;
+  approvedCount: number;
+  rejectedCount: number;
+  syncedAt: string;
+}
+
+export interface DocumentAuditLogEntry {
+  id: string;
+  document_id: string | null;
+  actor_user_id: string;
+  actor_name: string | null;
+  actor_role: string | null;
+  action: string;
+  storage_provider: string | null;
+  details: string | null;
+  ip_address: string | null;
+  timestamp: string;
+}
+
+export type ThemePreference = 'light' | 'dark' | 'system';
+
+export interface UserPreferences {
+  userId: string;
+  theme: ThemePreference;
+  emailWelcome: boolean;
+  emailDocRequests: boolean;
+  emailDocUploads: boolean;
+  emailStatusUpdates: boolean;
+  emailAnnouncements: boolean;
+  updatedAt: string | null;
+}
+
+export interface DocumentRequestRecord {
+  id: string;
+  authorizationId: string;
+  paNumber: string;
+  requestedByUserId: string;
+  requestedByName: string;
+  requestedByRole: string;
+  assignedUserId: string | null;
+  assignedEmail: string | null;
+  documentName: string;
+  category: DocumentCategory;
+  reason: string;
+  instructions: string;
+  dueDate: string | null;
+  status: 'PENDING' | 'FULFILLED' | 'CANCELLED';
+  fulfilledDocumentId: string | null;
+  fulfilledAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  emailStatus?: string | null;
+}
+
+export interface EmailNotificationLogEntry {
+  id: string;
+  dedupeKey: string | null;
+  userId: string | null;
+  recipientEmail: string;
+  recipientName: string | null;
+  eventType: string;
+  subject: string;
+  referenceEntityType: string | null;
+  referenceEntityId: string | null;
+  status: 'PENDING' | 'SENT' | 'FAILED' | 'SKIPPED';
+  attempts: number;
+  maxAttempts: number;
+  messageId: string | null;
+  lastError: string | null;
+  sentAt: string | null;
+  nextRetryAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EmailNotificationListResponse {
+  items: EmailNotificationLogEntry[];
+  counts: {
+    SENT: number;
+    FAILED: number;
+    PENDING: number;
+    SKIPPED: number;
+  };
+}
+
+export type SupportTicketCategory =
+  | 'ACCOUNT_LOGIN'
+  | 'AUTHORIZATION_WORKFLOW'
+  | 'DOCUMENT_UPLOAD'
+  | 'GOOGLE_INTEGRATION'
+  | 'NOTIFICATIONS_EMAIL'
+  | 'TECHNICAL_ISSUE'
+  | 'GENERAL_INQUIRY';
+
+export interface SupportTicketRecord {
+  id: string;
+  ticketRef: string;
+  userId: string | null;
+  fullName: string;
+  email: string;
+  userRole: string;
+  subject: string;
+  category: SupportTicketCategory;
+  message: string;
+  authorizationRef: string | null;
+  status: 'OPEN' | 'IN_REVIEW' | 'RESOLVED';
+  emailStatus: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SupportTicketCreateResponse {
+  id: string;
+  ticketRef: string;
+  status: string;
+  emailStatus: string | null;
+  createdAt: string;
+  message: string;
+}
+
+

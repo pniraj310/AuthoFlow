@@ -66,9 +66,29 @@ export function verifyOtpHash(expectedHash: string, candidateHash: string): bool
 
 let cachedTransporter: Transporter | null = null;
 let cachedTransporterKey: string | null = null;
+let verifiedTransporterKey: string | null = null;
 
 export const DEFAULT_PLATFORM_EMAIL = 'authflowai.platform@gmail.com';
 export const DEFAULT_EMAIL_SENDER = `AuthFlow AI <${DEFAULT_PLATFORM_EMAIL}>`;
+
+export interface EmailDeliveryInfo {
+  messageId: string;
+  accepted: string[];
+  rejected: string[];
+  response?: string;
+}
+
+export function maskEmail(raw: string): string {
+  const value = String(raw || '').trim().toLowerCase();
+  const atIdx = value.indexOf('@');
+  if (atIdx <= 0) return '[invalid-email]';
+  const local = value.slice(0, atIdx);
+  const domain = value.slice(atIdx + 1);
+  if (local.length <= 2) {
+    return `${local[0]}***@${domain}`;
+  }
+  return `${local.slice(0, 2)}***@${domain}`;
+}
 
 function resolveSmtpConfig() {
   const host = process.env.SMTP_HOST!.trim();
@@ -87,18 +107,92 @@ function resolveSmtpConfig() {
   return { host, port, secure, user, pass, from };
 }
 
-function getSmtpTransporter(config: ReturnType<typeof resolveSmtpConfig>): Transporter {
+function extractSafeSmtpError(err: unknown): {
+  code?: string;
+  responseCode?: number;
+  command?: string;
+  message: string;
+} {
+  const e = err as Record<string, any> | null;
+  return {
+    code: typeof e?.code === 'string' ? e.code : undefined,
+    responseCode: typeof e?.responseCode === 'number' ? e.responseCode : undefined,
+    command: typeof e?.command === 'string' ? e.command : undefined,
+    message: typeof e?.message === 'string' ? e.message : 'SMTP_SEND_FAILED'
+  };
+}
+
+function getSmtpTransporter(config: ReturnType<typeof resolveSmtpConfig>): {
+  transporter: Transporter;
+  key: string;
+} {
   const key = `${config.host}:${config.port}:${config.secure}:${config.user}:${config.pass}`;
   if (!cachedTransporter || cachedTransporterKey !== key) {
     cachedTransporter = nodemailer.createTransport({
       host: config.host,
       port: config.port,
       secure: config.secure,
+      connectionTimeout: 10_000,
+      greetingTimeout: 10_000,
+      socketTimeout: 15_000,
       auth: { user: config.user, pass: config.pass }
     });
     cachedTransporterKey = key;
+    verifiedTransporterKey = null;
   }
-  return cachedTransporter;
+  return { transporter: cachedTransporter, key };
+}
+
+export async function verifySmtpConnection(): Promise<{
+  connected: boolean;
+  code?: string;
+  responseCode?: number;
+  command?: string;
+  error?: string;
+}> {
+  if (!isSmtpConfigured()) {
+    console.warn('[AuthFlow SMTP] Connection status: NOT_CONFIGURED (missing SMTP_HOST/SMTP_USER/SMTP_PASS)');
+    return { connected: false, code: 'SMTP_NOT_CONFIGURED', error: 'SMTP_NOT_CONFIGURED' };
+  }
+  const config = resolveSmtpConfig();
+  const { transporter, key } = getSmtpTransporter(config);
+  if (verifiedTransporterKey === key) {
+    return { connected: true };
+  }
+  try {
+    await transporter.verify();
+    verifiedTransporterKey = key;
+    console.info('[AuthFlow SMTP] Connection status: VERIFIED', {
+      host: config.host,
+      port: config.port,
+      secure: config.secure,
+      user: config.user,
+      from: config.from
+    });
+    return { connected: true };
+  } catch (err) {
+    verifiedTransporterKey = null;
+    cachedTransporter = null;
+    cachedTransporterKey = null;
+    const safeErr = extractSafeSmtpError(err);
+    console.error('[AuthFlow SMTP] Connection status: FAILED', {
+      host: config.host,
+      port: config.port,
+      secure: config.secure,
+      user: config.user,
+      code: safeErr.code,
+      responseCode: safeErr.responseCode,
+      command: safeErr.command,
+      message: safeErr.message
+    });
+    return {
+      connected: false,
+      code: safeErr.code,
+      responseCode: safeErr.responseCode,
+      command: safeErr.command,
+      error: safeErr.message
+    };
+  }
 }
 
 export async function sendEmailMessage(params: {
@@ -106,21 +200,74 @@ export async function sendEmailMessage(params: {
   subject: string;
   text: string;
   html?: string;
-}): Promise<void> {
+}): Promise<EmailDeliveryInfo> {
   if (!isSmtpConfigured()) {
-    throw new Error('SMTP_NOT_CONFIGURED');
+    throw Object.assign(new Error('SMTP_NOT_CONFIGURED'), { code: 'SMTP_NOT_CONFIGURED' });
   }
 
   const config = resolveSmtpConfig();
-  const transporter = getSmtpTransporter(config);
+  const verification = await verifySmtpConnection();
+  if (!verification.connected) {
+    throw Object.assign(new Error(verification.error || 'SMTP_CONNECTION_FAILED'), {
+      code: verification.code || 'SMTP_CONNECTION_FAILED',
+      responseCode: verification.responseCode,
+      command: verification.command
+    });
+  }
 
-  await transporter.sendMail({
-    from: config.from,
-    to: params.to,
-    subject: params.subject,
-    text: params.text,
-    html: params.html
-  });
+  const { transporter } = getSmtpTransporter(config);
+
+  try {
+    const info = await transporter.sendMail({
+      from: config.from,
+      to: params.to,
+      subject: params.subject,
+      text: params.text,
+      html: params.html
+    });
+    const accepted = Array.isArray(info.accepted) ? info.accepted.map(String) : [];
+    const rejected = Array.isArray(info.rejected) ? info.rejected.map(String) : [];
+
+    if (accepted.length === 0 || rejected.length > 0) {
+      const rejectErr = Object.assign(
+        new Error(`SMTP server rejected recipient (${rejected.length} rejected, ${accepted.length} accepted)`),
+        { code: 'SMTP_RECIPIENT_REJECTED', rejected }
+      );
+      throw rejectErr;
+    }
+
+    console.info('[AuthFlow SMTP] Email accepted by SMTP server', {
+      to: maskEmail(params.to),
+      from: config.from,
+      messageId: info.messageId,
+      acceptedCount: accepted.length
+    });
+
+    return {
+      messageId: info.messageId || '',
+      accepted,
+      rejected,
+      response: typeof info.response === 'string' ? info.response : undefined
+    };
+  } catch (err) {
+    // Reset cached transporter on connection/auth failures so next call re-establishes cleanly
+    const safeErr = extractSafeSmtpError(err);
+    if (safeErr.code && ['ECONNECTION', 'ETIMEDOUT', 'ESOCKET', 'EAUTH', 'EPIPE'].includes(safeErr.code)) {
+      verifiedTransporterKey = null;
+      cachedTransporter = null;
+      cachedTransporterKey = null;
+    }
+    console.error('[AuthFlow SMTP] Email delivery failed', {
+      to: maskEmail(params.to),
+      host: config.host,
+      port: config.port,
+      code: safeErr.code,
+      responseCode: safeErr.responseCode,
+      command: safeErr.command,
+      message: safeErr.message
+    });
+    throw err;
+  }
 }
 
 export function normalizePhoneE164(rawPhone: string, countryCode = '+91'): string | null {

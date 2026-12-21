@@ -52,6 +52,7 @@ export const PatientRegisterPage: React.FC = () => {
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [googleLoading, setGoogleLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [pendingGoogleCredential, setPendingGoogleCredential] = useState<string | null>(null);
 
@@ -65,6 +66,7 @@ export const PatientRegisterPage: React.FC = () => {
   const completeGoogleRegistration = useCallback(async (credential: string) => {
     setErrorMessage(null);
     setLoading(true);
+    setGoogleLoading(true);
     try {
       const authResult = await AuthService.authenticateWithGoogle({
         credential,
@@ -75,9 +77,10 @@ export const PatientRegisterPage: React.FC = () => {
       authenticateSession(authResult.token, authResult.user, authResult.role);
       navigate(authResult.redirectUrl, { replace: true });
     } catch (err: any) {
-      setErrorMessage(err?.message || 'Unable to register with Google.');
+      setErrorMessage(err?.message || 'Google sign-up could not be completed. Please try again.');
     } finally {
       setLoading(false);
+      setGoogleLoading(false);
       setPendingGoogleCredential(null);
     }
   }, [authenticateSession, navigate]);
@@ -208,6 +211,7 @@ export const PatientRegisterPage: React.FC = () => {
               onCredential={handleGoogleCredential}
               onError={handleGoogleError}
               disabled={loading}
+              loading={googleLoading}
             />
             {pendingGoogleCredential && !formData.termsAccepted && (
               <p className="text-[11px] text-amber-700 font-medium text-center">

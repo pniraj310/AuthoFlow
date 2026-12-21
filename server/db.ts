@@ -15,6 +15,23 @@ export interface DbAdapter {
   execute(sql: string, params?: any[]): Promise<void>;
 }
 
+export const PRIMARY_ADMIN_EMAIL = 'authflowai.platform@gmail.com';
+export const SECONDARY_ADMIN_EMAIL = 'pniraj310@gmail.com';
+export const DESIGNATED_ADMIN_EMAILS = [PRIMARY_ADMIN_EMAIL, SECONDARY_ADMIN_EMAIL] as const;
+
+export function normalizeEmail(raw?: string | null): string {
+  return typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+}
+
+export function isPrimaryAdminEmail(raw?: string | null): boolean {
+  return normalizeEmail(raw) === PRIMARY_ADMIN_EMAIL;
+}
+
+export function isDesignatedAdminEmail(raw?: string | null): boolean {
+  const email = normalizeEmail(raw);
+  return email === PRIMARY_ADMIN_EMAIL || email === SECONDARY_ADMIN_EMAIL;
+}
+
 export function toDbBool(db: DbAdapter, value: boolean): boolean | number {
   return db.kind === 'postgres' ? Boolean(value) : value ? 1 : 0;
 }
@@ -64,6 +81,12 @@ export async function createDatabase(): Promise<DbAdapter> {
   } else {
     const dataDir = path.resolve(process.cwd(), '.data');
     fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    if (process.env.NODE_ENV === 'production') {
+      console.warn(
+        '[AuthFlow DB] WARNING: Using local SQLite file persistence in production (.data/authflow.db). ' +
+        'Configure DATABASE_URL or PG_CONNECTION_STRING with a persistent PostgreSQL database so accounts and data survive redeploys.'
+      );
+    }
     const dbPath = path.join(dataDir, 'authflow.db');
     const sqliteMod = require('node:sqlite') as { DatabaseSync: new (file: string) => SqliteDatabase };
     const sqlite = new sqliteMod.DatabaseSync(dbPath);
@@ -312,6 +335,160 @@ async function initializeSchemaAndSeedMetadata(db: DbAdapter): Promise<void> {
       invalidated_at TEXT,
       ip_address TEXT,
       created_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS notification_reads (
+      notification_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      read_at TEXT NOT NULL,
+      PRIMARY KEY (notification_id, user_id)
+    )`,
+    `CREATE TABLE IF NOT EXISTS user_profiles (
+      user_id TEXT PRIMARY KEY,
+      address TEXT,
+      bio TEXT,
+      emergency_contact TEXT,
+      specialization TEXT,
+      department TEXT,
+      qualification TEXT,
+      license_number TEXT,
+      hospital_contact_name TEXT,
+      hospital_contact_phone TEXT,
+      hospital_contact_email TEXT,
+      admin_title TEXT,
+      admin_department TEXT,
+      pending_email_change TEXT,
+      updated_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS user_documents (
+      id TEXT PRIMARY KEY,
+      owner_user_id TEXT NOT NULL,
+      authorization_id TEXT,
+      pa_number TEXT,
+      title TEXT NOT NULL,
+      category TEXT NOT NULL,
+      original_file_name TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      file_size_bytes INTEGER NOT NULL,
+      sha256_hash TEXT,
+      storage_provider TEXT NOT NULL DEFAULT 'LOCAL_PRIVATE',
+      drive_file_id TEXT,
+      drive_folder_id TEXT,
+      local_storage_key TEXT,
+      scan_status TEXT NOT NULL DEFAULT 'CLEAN_HEADER_VERIFIED',
+      uploaded_by_user_id TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS google_integrations (
+      id TEXT PRIMARY KEY,
+      provider TEXT NOT NULL,
+      scope_key TEXT NOT NULL,
+      owner_user_id TEXT,
+      connected_email TEXT,
+      scopes TEXT,
+      drive_folder_id TEXT,
+      drive_folder_name TEXT,
+      spreadsheet_id TEXT,
+      spreadsheet_url TEXT,
+      auto_sync_enabled INTEGER NOT NULL DEFAULT 0,
+      filter_date_from TEXT,
+      filter_date_to TEXT,
+      last_sync_at TEXT,
+      last_sync_status TEXT,
+      last_sync_summary TEXT,
+      encrypted_metadata TEXT,
+      connected_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE (provider, scope_key)
+    )`,
+    `CREATE TABLE IF NOT EXISTS document_audit_logs (
+      id TEXT PRIMARY KEY,
+      document_id TEXT,
+      actor_user_id TEXT NOT NULL,
+      actor_name TEXT,
+      actor_role TEXT,
+      action TEXT NOT NULL,
+      storage_provider TEXT,
+      details TEXT,
+      ip_address TEXT,
+      timestamp TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS user_preferences (
+      user_id TEXT PRIMARY KEY,
+      theme TEXT NOT NULL DEFAULT 'light',
+      email_welcome INTEGER NOT NULL DEFAULT 1,
+      email_doc_requests INTEGER NOT NULL DEFAULT 1,
+      email_doc_uploads INTEGER NOT NULL DEFAULT 1,
+      email_status_updates INTEGER NOT NULL DEFAULT 1,
+      email_announcements INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS document_requests (
+      id TEXT PRIMARY KEY,
+      authorization_id TEXT NOT NULL,
+      pa_number TEXT NOT NULL,
+      requested_by_user_id TEXT NOT NULL,
+      requested_by_name TEXT,
+      requested_by_role TEXT,
+      assigned_user_id TEXT,
+      assigned_email TEXT,
+      document_name TEXT NOT NULL,
+      category TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      instructions TEXT,
+      due_date TEXT,
+      status TEXT NOT NULL DEFAULT 'PENDING',
+      fulfilled_document_id TEXT,
+      fulfilled_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS email_notification_logs (
+      id TEXT PRIMARY KEY,
+      dedupe_key TEXT,
+      user_id TEXT,
+      recipient_email TEXT NOT NULL,
+      recipient_name TEXT,
+      event_type TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      body_text TEXT,
+      body_html TEXT,
+      reference_entity_type TEXT,
+      reference_entity_id TEXT,
+      status TEXT NOT NULL DEFAULT 'PENDING',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      max_attempts INTEGER NOT NULL DEFAULT 3,
+      message_id TEXT,
+      last_error TEXT,
+      sent_at TEXT,
+      next_retry_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS support_tickets (
+      id TEXT PRIMARY KEY,
+      ticket_ref TEXT NOT NULL UNIQUE,
+      user_id TEXT,
+      full_name TEXT NOT NULL,
+      email TEXT NOT NULL,
+      user_role TEXT NOT NULL DEFAULT 'VISITOR',
+      subject TEXT NOT NULL,
+      category TEXT NOT NULL,
+      message TEXT NOT NULL,
+      authorization_ref TEXT,
+      status TEXT NOT NULL DEFAULT 'OPEN',
+      ip_address TEXT,
+      email_status TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS user_avatars (
+      user_id TEXT PRIMARY KEY,
+      mime_type TEXT NOT NULL,
+      file_size_bytes INTEGER NOT NULL,
+      sha256_hash TEXT NOT NULL,
+      data_base64 TEXT NOT NULL,
+      updated_at TEXT NOT NULL
     )`
   ];
 
@@ -341,6 +518,21 @@ async function initializeSchemaAndSeedMetadata(db: DbAdapter): Promise<void> {
     if (!colNames.has('avatar_url')) {
       await db.execute('ALTER TABLE users ADD COLUMN avatar_url TEXT');
     }
+    if (!colNames.has('welcome_shown_at')) {
+      await db.execute('ALTER TABLE users ADD COLUMN welcome_shown_at TEXT');
+    }
+
+    const notifCols = await db.queryAll<{ name: string }>('PRAGMA table_info(notifications)');
+    const notifColNames = new Set(notifCols.map(c => c.name));
+    if (!notifColNames.has('category')) {
+      await db.execute("ALTER TABLE notifications ADD COLUMN category TEXT NOT NULL DEFAULT 'SYSTEM'");
+    }
+    if (!notifColNames.has('dedupe_key')) {
+      await db.execute('ALTER TABLE notifications ADD COLUMN dedupe_key TEXT');
+    }
+    if (!notifColNames.has('read_at')) {
+      await db.execute('ALTER TABLE notifications ADD COLUMN read_at TEXT');
+    }
   } else {
     await db.execute('ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT FALSE');
     await db.execute('ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified_at TIMESTAMP WITH TIME ZONE');
@@ -348,6 +540,11 @@ async function initializeSchemaAndSeedMetadata(db: DbAdapter): Promise<void> {
     await db.execute('ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_verified_at TIMESTAMP WITH TIME ZONE');
     await db.execute('ALTER TABLE users ADD COLUMN IF NOT EXISTS google_subject_id VARCHAR(255)');
     await db.execute('ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url VARCHAR(512)');
+    await db.execute('ALTER TABLE users ADD COLUMN IF NOT EXISTS welcome_shown_at TIMESTAMP WITH TIME ZONE');
+
+    await db.execute("ALTER TABLE notifications ADD COLUMN IF NOT EXISTS category VARCHAR(32) NOT NULL DEFAULT 'SYSTEM'");
+    await db.execute('ALTER TABLE notifications ADD COLUMN IF NOT EXISTS dedupe_key VARCHAR(180)');
+    await db.execute('ALTER TABLE notifications ADD COLUMN IF NOT EXISTS read_at TIMESTAMP WITH TIME ZONE');
   }
 
   await db.execute(
@@ -360,6 +557,24 @@ async function initializeSchemaAndSeedMetadata(db: DbAdapter): Promise<void> {
   await db.execute('CREATE INDEX IF NOT EXISTS idx_email_verification_tokens_user ON email_verification_tokens(user_id)');
   await db.execute('CREATE INDEX IF NOT EXISTS idx_otp_challenges_lookup ON otp_challenges(channel, purpose, target, created_at)');
   await db.execute('CREATE INDEX IF NOT EXISTS idx_otp_challenges_user ON otp_challenges(user_id, channel, purpose)');
+  await db.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_dedupe_key ON notifications(dedupe_key) WHERE dedupe_key IS NOT NULL');
+  await db.execute('CREATE INDEX IF NOT EXISTS idx_notifications_recipient ON notifications(target_user_id, target_role, created_at)');
+  await db.execute('CREATE INDEX IF NOT EXISTS idx_notification_reads_user ON notification_reads(user_id)');
+  await db.execute('CREATE INDEX IF NOT EXISTS idx_user_documents_owner ON user_documents(owner_user_id, created_at)');
+  await db.execute('CREATE INDEX IF NOT EXISTS idx_user_documents_auth ON user_documents(authorization_id)');
+  await db.execute('CREATE INDEX IF NOT EXISTS idx_user_documents_drive ON user_documents(drive_file_id)');
+  await db.execute('CREATE INDEX IF NOT EXISTS idx_google_integrations_owner ON google_integrations(owner_user_id, provider)');
+  await db.execute('CREATE INDEX IF NOT EXISTS idx_document_audit_doc ON document_audit_logs(document_id, timestamp)');
+  await db.execute('CREATE INDEX IF NOT EXISTS idx_document_audit_actor ON document_audit_logs(actor_user_id, timestamp)');
+  await db.execute('CREATE INDEX IF NOT EXISTS idx_doc_requests_auth ON document_requests(authorization_id, created_at)');
+  await db.execute('CREATE INDEX IF NOT EXISTS idx_doc_requests_assigned ON document_requests(assigned_user_id, status)');
+  await db.execute('CREATE INDEX IF NOT EXISTS idx_doc_requests_email ON document_requests(assigned_email, status)');
+  await db.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_email_logs_dedupe ON email_notification_logs(dedupe_key) WHERE dedupe_key IS NOT NULL');
+  await db.execute('CREATE INDEX IF NOT EXISTS idx_email_logs_status ON email_notification_logs(status, created_at)');
+  await db.execute('CREATE INDEX IF NOT EXISTS idx_email_logs_user ON email_notification_logs(user_id, created_at)');
+  await db.execute('CREATE INDEX IF NOT EXISTS idx_support_tickets_user ON support_tickets(user_id, created_at)');
+  await db.execute('CREATE INDEX IF NOT EXISTS idx_support_tickets_email ON support_tickets(LOWER(email), created_at)');
+  await db.execute('CREATE INDEX IF NOT EXISTS idx_support_tickets_status ON support_tickets(status, created_at)');
 
   const now = new Date().toISOString();
 
@@ -457,42 +672,97 @@ async function initializeSchemaAndSeedMetadata(db: DbAdapter): Promise<void> {
     );
   }
 
-  // Initial administrator email for Google OAuth / Email OTP bootstrap
-  // Defaults to the dedicated platform administrator mailbox; never deletes or auto-promotes existing users.
-  const DEFAULT_ADMIN_EMAIL = 'authflowai.platform@gmail.com';
-  const envAdminEmail = process.env.ADMIN_INITIAL_EMAIL?.trim().toLowerCase() || DEFAULT_ADMIN_EMAIL;
-  if (envAdminEmail) {
-    const activeAdmin = await db.queryOne<{ cnt: number }>(
-      "SELECT COUNT(*) AS cnt FROM users WHERE role = 'ADMIN' AND status = 'ACTIVE' AND deleted_at IS NULL"
+  // One-time V5 backfill so existing users do not see the new-user welcome banner on every login
+  const v5WelcomeBackfill = await db.queryOne('SELECT setting_key FROM system_settings WHERE setting_key = ?', [
+    'migration_v5_welcome_backfill'
+  ]);
+  if (!v5WelcomeBackfill) {
+    await db.execute(
+      `UPDATE users
+       SET welcome_shown_at = COALESCE(last_login_at, created_at, ?)
+       WHERE welcome_shown_at IS NULL`,
+      [now]
     );
-    if (!activeAdmin || Number(activeAdmin.cnt) === 0) {
-      const existingByEmail = await db.queryOne('SELECT id FROM users WHERE LOWER(email) = ?', [envAdminEmail]);
-      if (!existingByEmail) {
-        const adminId = crypto.randomUUID();
-        const firstName = process.env.ADMIN_INITIAL_FIRST_NAME?.trim() || 'System';
-        const lastName = process.env.ADMIN_INITIAL_LAST_NAME?.trim() || 'Administrator';
+    await db.execute(
+      'INSERT INTO system_settings (setting_key, value_json, updated_at) VALUES (?, ?, ?)',
+      ['migration_v5_welcome_backfill', JSON.stringify({ completedAt: now }), now]
+    );
+  }
+
+  // Additive, idempotent designated administrator sync.
+  // Primary admin: authflowai.platform@gmail.com | Secondary admin: pniraj310@gmail.com
+  // Never deletes users, resets passwords, creates duplicates, or alters non-designated users.
+  const adminRole = allRoles.find(r => r.role_name === 'ADMIN');
+  const designatedAdmins = Array.from(
+    new Set(
+      [
+        normalizeEmail(process.env.ADMIN_INITIAL_EMAIL) || PRIMARY_ADMIN_EMAIL,
+        PRIMARY_ADMIN_EMAIL,
+        SECONDARY_ADMIN_EMAIL
+      ].filter(email => isDesignatedAdminEmail(email))
+    )
+  );
+
+  for (const adminEmail of designatedAdmins) {
+    const existing = await db.queryOne<{ id: string; role: string; status: string; deleted_at: string | null }>(
+      'SELECT id, role, status, deleted_at FROM users WHERE LOWER(TRIM(email)) = ? ORDER BY deleted_at IS NULL DESC LIMIT 1',
+      [adminEmail]
+    );
+    if (existing && !existing.deleted_at) {
+      if (existing.role !== 'ADMIN') {
         await db.execute(
-          `INSERT INTO users (
-            id, username, email, password_hash, first_name, last_name, role, status,
-            organization, email_verified, email_verified_at, must_change_password, token_version, is_active, terms_accepted_at, created_at, updated_at
-          ) VALUES (?, ?, ?, NULL, ?, ?, 'ADMIN', 'ACTIVE', 'AuthFlow Governance', ?, ?, 0, 1, 1, ?, ?, ?)`,
-          [adminId, `admin_${adminId.slice(0, 6)}`, envAdminEmail, firstName, lastName, toDbBool(db, true), now, now, now, now]
+          "UPDATE users SET role = 'ADMIN', token_version = token_version + 1, updated_at = ? WHERE id = ?",
+          [now, existing.id]
         );
-        const adminRole = allRoles.find(r => r.role_name === 'ADMIN');
-        if (adminRole) {
-          await db.execute(
-            'INSERT INTO user_roles (user_id, role_id, assigned_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING',
-            [adminId, adminRole.id, now]
-          );
-        }
+      }
+      if (adminRole) {
+        await db.execute(
+          'INSERT INTO user_roles (user_id, role_id, assigned_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING',
+          [existing.id, adminRole.id, now]
+        );
       }
     }
   }
 
-  // Seed non-credential clinical authorization records for clinical workflow readiness
-  const authCount = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM authorizations');
-  if (!authCount || Number(authCount.cnt) === 0) {
-    await seedClinicalAuthorizations(db, now);
+  // Bootstrap primary administrator only when zero active ADMIN accounts exist and no matching row exists
+  const activeAdmin = await db.queryOne<{ cnt: number }>(
+    "SELECT COUNT(*) AS cnt FROM users WHERE role = 'ADMIN' AND status = 'ACTIVE' AND deleted_at IS NULL"
+  );
+  if (!activeAdmin || Number(activeAdmin.cnt) === 0) {
+    const existingByEmail = await db.queryOne('SELECT id FROM users WHERE LOWER(TRIM(email)) = ?', [PRIMARY_ADMIN_EMAIL]);
+    if (!existingByEmail) {
+      const adminId = crypto.randomUUID();
+      const firstName = process.env.ADMIN_INITIAL_FIRST_NAME?.trim() || 'Autho';
+      const lastName = process.env.ADMIN_INITIAL_LAST_NAME?.trim() || 'Flow';
+      await db.execute(
+        `INSERT INTO users (
+          id, username, email, password_hash, first_name, last_name, role, status,
+          organization, email_verified, email_verified_at, must_change_password, token_version, is_active, terms_accepted_at, created_at, updated_at
+        ) VALUES (?, ?, ?, NULL, ?, ?, 'ADMIN', 'ACTIVE', 'AuthFlow Governance', ?, ?, 0, 1, 1, ?, ?, ?)`,
+        [adminId, `admin_${adminId.slice(0, 6)}`, PRIMARY_ADMIN_EMAIL, firstName, lastName, toDbBool(db, true), now, now, now, now]
+      );
+      if (adminRole) {
+        await db.execute(
+          'INSERT INTO user_roles (user_id, role_id, assigned_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING',
+          [adminId, adminRole.id, now]
+        );
+      }
+    }
+  }
+
+  // One-time clinical authorization seed guard (never re-seeds on every startup)
+  const v4SeedGuard = await db.queryOne('SELECT setting_key FROM system_settings WHERE setting_key = ?', [
+    'migration_v4_initial_seed_complete'
+  ]);
+  if (!v4SeedGuard) {
+    const authCount = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM authorizations');
+    if (!authCount || Number(authCount.cnt) === 0) {
+      await seedClinicalAuthorizations(db, now);
+    }
+    await db.execute(
+      'INSERT INTO system_settings (setting_key, value_json, updated_at) VALUES (?, ?, ?)',
+      ['migration_v4_initial_seed_complete', JSON.stringify({ completedAt: now }), now]
+    );
   }
 }
 

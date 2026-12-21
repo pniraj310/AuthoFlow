@@ -34,6 +34,7 @@ interface GoogleSignInButtonProps {
   onCredential: (credential: string) => Promise<void>;
   onError: (message: string) => void;
   disabled?: boolean;
+  loading?: boolean;
 }
 
 type GsiState = 'initializing' | 'ready' | 'unavailable';
@@ -96,8 +97,9 @@ function loadGoogleGsiScript(): Promise<void> {
     };
 
     const onError = () => {
+      console.warn('[AuthFlow Google Sign-In] Failed to load Google Identity Services script.');
       finishFailure(
-        'Unable to load Google Identity Services (accounts.google.com/gsi/client). Please verify your network connection or browser privacy settings.'
+        'Google Sign-In is temporarily unavailable. Please check your internet connection or use email sign-in.'
       );
     };
 
@@ -114,8 +116,9 @@ function loadGoogleGsiScript(): Promise<void> {
       if (window.google?.accounts?.id) {
         finishSuccess();
       } else {
+        console.warn('[AuthFlow Google Sign-In] Timed out loading Google Identity Services script.');
         finishFailure(
-          'Google Sign-In timed out while loading accounts.google.com/gsi/client. Check network access or third-party script blockers.'
+          'Google Sign-In took too long to load. Please try again or use email sign-in.'
         );
       }
     }, GSI_LOAD_TIMEOUT_MS);
@@ -128,15 +131,19 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({
   mode = 'login',
   onCredential,
   onError,
-  disabled = false
+  disabled = false,
+  loading = false
 }) => {
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const gsiContainerRef = useRef<HTMLDivElement | null>(null);
   const initializedClientIdRef = useRef<string | null>(null);
   const callbackRef = useRef(onCredential);
   const errorRef = useRef(onError);
+  const disabledRef = useRef(disabled || loading);
+  const submittingRef = useRef(false);
   callbackRef.current = onCredential;
   errorRef.current = onError;
+  disabledRef.current = disabled || loading;
 
   const initialEnvClientId = import.meta.env.VITE_GOOGLE_CLIENT_ID?.trim() || null;
   const [clientId, setClientId] = useState<string | null>(initialEnvClientId);
@@ -186,7 +193,8 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({
 
     if (configLoaded && !clientId) {
       setGsiState('unavailable');
-      setInitFailureReason('Google Sign-In is not configured on the server.');
+      console.warn('[AuthFlow Google Sign-In] GOOGLE_CLIENT_ID is not configured.');
+      setInitFailureReason('Google Sign-In is currently unavailable. Please sign in with your email address.');
       return;
     }
 
@@ -207,10 +215,14 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({
           gsiId.initialize({
             client_id: clientId,
             callback: (response) => {
+              if (disabledRef.current || submittingRef.current) return;
               if (response?.credential) {
-                void callbackRef.current(response.credential);
+                submittingRef.current = true;
+                void Promise.resolve(callbackRef.current(response.credential)).finally(() => {
+                  submittingRef.current = false;
+                });
               } else {
-                errorRef.current('Google sign-in did not return a verified identity token.');
+                errorRef.current('We could not verify your Google sign-in. Please try again.');
               }
             },
             auto_select: false,
@@ -231,8 +243,9 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({
 
         if (container.childElementCount === 0) {
           const origin = typeof window !== 'undefined' ? window.location.origin : 'current origin';
+          console.warn(`[AuthFlow Google Sign-In] Button failed to render for origin: ${origin}. Verify Authorized JavaScript origins.`);
           throw new Error(
-            `Google Sign-In could not initialize for ${origin}. Verify Authorized JavaScript origins in Google Cloud Console.`
+            'Google Sign-In is temporarily unavailable on this page. Please try again or use email sign-in.'
           );
         }
 
@@ -257,9 +270,9 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({
   const label = mode === 'register' ? 'Sign up with Google' : 'Continue with Google';
 
   const handleFallbackClick = () => {
-    if (disabled) return;
+    if (disabled || loading) return;
     if (!clientId) {
-      errorRef.current('Google Sign-In is not configured on the server.');
+      errorRef.current('Google Sign-In is currently unavailable. Please sign in with your email address.');
       return;
     }
     if (gsiState === 'unavailable') {
@@ -267,35 +280,48 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({
       setInitFailureReason(null);
       setRetryTick((prev) => prev + 1);
       errorRef.current(
-        initFailureReason || 'Google Sign-In is currently unavailable. Retrying connection...'
+        initFailureReason || 'Google Sign-In is currently unavailable. Trying again...'
       );
       return;
     }
-    errorRef.current('Google Sign-In is initializing. Please wait a moment and try again.');
+    errorRef.current('Google Sign-In is getting ready. Please wait a moment and try again.');
   };
+
+  const isBlocked = disabled || loading;
 
   return (
     <div
       ref={wrapperRef}
+      aria-busy={loading}
       className={`relative w-full min-h-[44px] flex items-center justify-center ${
-        disabled ? 'opacity-50 pointer-events-none' : ''
+        isBlocked ? 'pointer-events-none' : ''
       }`}
     >
       <div
         ref={gsiContainerRef}
         className={
           gsiState === 'ready'
-            ? 'w-full flex justify-center min-h-[44px]'
+            ? `w-full flex justify-center min-h-[44px] ${loading ? 'opacity-40' : disabled ? 'opacity-50' : ''}`
             : 'absolute inset-0 opacity-0 pointer-events-none overflow-hidden'
         }
       />
 
-      {gsiState !== 'ready' && (
+      {loading && (
+        <div
+          role="status"
+          className="absolute inset-0 flex items-center justify-center gap-2 rounded-xl bg-white/90 border border-slate-200 text-xs font-semibold text-slate-700"
+        >
+          <div className="w-4 h-4 border-2 border-teal-600/30 border-t-teal-600 rounded-full animate-spin" />
+          <span>{mode === 'register' ? 'Setting up your account...' : 'Signing in with Google...'}</span>
+        </div>
+      )}
+
+      {!loading && gsiState !== 'ready' && (
         <button
           type="button"
           onClick={handleFallbackClick}
-          disabled={disabled}
-          className="w-full h-11 flex items-center justify-center gap-2.5 px-4 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 active:bg-slate-100 text-slate-700 text-xs font-semibold shadow-2xs transition-colors cursor-pointer"
+          disabled={isBlocked}
+          className="w-full h-11 flex items-center justify-center gap-2.5 px-4 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 active:bg-slate-100 text-slate-700 text-xs font-semibold shadow-2xs transition-colors disabled:opacity-50 cursor-pointer"
         >
           <GoogleIcon />
           <span>{label}</span>

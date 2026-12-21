@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { AuthService } from '../../services/authService';
 import { useAuthFlow } from '../../context/AuthFlowContext';
 import { User, AccountStatus, RoleDefinition } from '../../types';
+import { UserAvatar } from '../../components/common/UserAvatar';
 import {
   Users,
   Search,
@@ -63,7 +64,15 @@ export const AdminUsersPage: React.FC = () => {
     firstName: '',
     lastName: '',
     phoneNumber: '',
-    organization: ''
+    organization: '',
+    dateOfBirth: '',
+    address: '',
+    emergencyContact: '',
+    specialization: '',
+    department: '',
+    qualification: '',
+    licenseNumber: '',
+    adminTitle: ''
   });
 
   const loadData = useCallback(async () => {
@@ -117,7 +126,7 @@ export const AdminUsersPage: React.FC = () => {
     e.preventDefault();
     if (!editUser) return;
     try {
-      await AuthService.updateAdminUser(editUser.id, editForm);
+      await AuthService.updateAdminUserProfile(editUser.id, editForm);
       setEditUser(null);
       setFeedback({ type: 'success', text: 'User profile updated successfully.' });
       await loadData();
@@ -325,10 +334,21 @@ export const AdminUsersPage: React.FC = () => {
                         {u.id.slice(0, 8)}
                       </td>
                       <td className="py-3 px-4 whitespace-nowrap">
-                        <div className="font-semibold text-slate-900">
-                          {u.firstName} {u.lastName} {isSelf && <span className="text-[10px] text-teal-700 font-mono">(You)</span>}
+                        <div className="flex items-center gap-2.5">
+                          <UserAvatar
+                            avatarUrl={u.avatarUrl}
+                            firstName={u.firstName}
+                            lastName={u.lastName}
+                            alt={`${u.firstName} ${u.lastName}`}
+                            className="w-8 h-8 rounded-full bg-slate-900 text-white flex items-center justify-center text-[11px] font-bold font-mono overflow-hidden shrink-0 border border-slate-200"
+                          />
+                          <div>
+                            <div className="font-semibold text-slate-900">
+                              {u.firstName} {u.lastName} {isSelf && <span className="text-[10px] text-teal-700 font-mono">(You)</span>}
+                            </div>
+                            {u.organization && <div className="text-[11px] text-slate-500">{u.organization}</div>}
+                          </div>
                         </div>
-                        {u.organization && <div className="text-[11px] text-slate-500">{u.organization}</div>}
                       </td>
                       <td className="py-3 px-4 whitespace-nowrap">
                         <div className="flex items-center gap-1.5 text-slate-800">
@@ -364,16 +384,43 @@ export const AdminUsersPage: React.FC = () => {
                       <td className="py-3 px-4 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1">
                           <button
-                            onClick={() => {
+                            onClick={async () => {
                               setEditUser(u);
                               setEditForm({
                                 firstName: u.firstName,
                                 lastName: u.lastName,
                                 phoneNumber: u.phoneNumber || '',
-                                organization: u.organization || ''
+                                organization: u.organization || '',
+                                dateOfBirth: '',
+                                address: '',
+                                emergencyContact: '',
+                                specialization: '',
+                                department: '',
+                                qualification: '',
+                                licenseNumber: '',
+                                adminTitle: ''
                               });
+                              try {
+                                const full = await AuthService.fetchAdminUserProfile(u.id);
+                                setEditForm({
+                                  firstName: full.firstName || u.firstName,
+                                  lastName: full.lastName || u.lastName,
+                                  phoneNumber: full.phoneNumber || '',
+                                  organization: full.organization || '',
+                                  dateOfBirth: full.dateOfBirth || '',
+                                  address: full.address || '',
+                                  emergencyContact: full.emergencyContact || '',
+                                  specialization: full.specialization || '',
+                                  department: full.department || '',
+                                  qualification: full.qualification || '',
+                                  licenseNumber: full.licenseNumber || '',
+                                  adminTitle: full.adminTitle || ''
+                                });
+                              } catch {
+                                // Keep basic fields populated if extended profile fails to fetch
+                              }
                             }}
-                            title="Edit profile"
+                            title="Edit full profile"
                             className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100 cursor-pointer"
                           >
                             <Edit3 className="w-3.5 h-3.5" />
@@ -606,6 +653,57 @@ export const AdminUsersPage: React.FC = () => {
                   className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200"
                 />
               </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Date of Birth</label>
+                  <input
+                    type="date"
+                    value={editForm.dateOfBirth}
+                    onChange={e => setEditForm(f => ({ ...f, dateOfBirth: e.target.value }))}
+                    className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Emergency Contact</label>
+                  <input
+                    type="text"
+                    value={editForm.emergencyContact}
+                    onChange={e => setEditForm(f => ({ ...f, emergencyContact: e.target.value }))}
+                    className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Address</label>
+                <input
+                  type="text"
+                  value={editForm.address}
+                  onChange={e => setEditForm(f => ({ ...f, address: e.target.value }))}
+                  className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200"
+                />
+              </div>
+              {editUser.role === 'DOCTOR' && (
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Specialization</label>
+                    <input
+                      type="text"
+                      value={editForm.specialization}
+                      onChange={e => setEditForm(f => ({ ...f, specialization: e.target.value }))}
+                      className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">License / NPI</label>
+                    <input
+                      type="text"
+                      value={editForm.licenseNumber}
+                      onChange={e => setEditForm(f => ({ ...f, licenseNumber: e.target.value }))}
+                      className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200"
+                    />
+                  </div>
+                </div>
+              )}
               <div className="pt-2 flex justify-end gap-2">
                 <button type="button" onClick={() => setEditUser(null)} className="px-4 py-2 text-xs font-semibold text-slate-600 rounded-xl">
                   Cancel

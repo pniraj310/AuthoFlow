@@ -1,7 +1,8 @@
-import React, { useState, useEffect } from 'react';
+import React, { useEffect } from 'react';
 import { NavLink } from 'react-router-dom';
 import { useAuthFlow } from '../../context/AuthFlowContext';
 import { ROLE_DASHBOARD_ROUTES } from '../../services/authService';
+import { UserAvatar } from './UserAvatar';
 import {
   LayoutDashboard,
   FileText,
@@ -15,27 +16,38 @@ import {
   KeyRound,
   Settings,
   Database,
+  FolderOpen,
+  UserCircle,
+  FileSpreadsheet,
+  Mail,
   X
 } from 'lucide-react';
 import { AuthFlowLogo } from './Logo';
 
 interface SidebarProps {
   onOpenCreateModal: () => void;
+  isDesktopOpen: boolean;
   isOpenMobile?: boolean;
   onCloseMobile?: () => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
   onOpenCreateModal,
+  isDesktopOpen,
   isOpenMobile = false,
   onCloseMobile
 }) => {
   const { currentRole, authorizations, currentUser } = useAuthFlow();
-  const [avatarError, setAvatarError] = useState(false);
 
+  // Close mobile drawer on Escape
   useEffect(() => {
-    setAvatarError(false);
-  }, [currentUser?.avatarUrl]);
+    if (!isOpenMobile || !onCloseMobile) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onCloseMobile();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpenMobile, onCloseMobile]);
 
   const dashboardRoute = ROLE_DASHBOARD_ROUTES[currentRole] || '/patient/dashboard';
   const pendingCount = authorizations.filter(a => ['SUBMITTED', 'UNDER_REVIEW', 'READY_FOR_REVIEW'].includes(a.status)).length;
@@ -53,8 +65,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const sidebarContent = (
     <div className="flex flex-col h-full">
       {currentRole === 'DOCTOR' && (
-        <div className="p-4 pb-2">
+        <div className="p-4 pb-2 shrink-0">
           <button
+            type="button"
             onClick={() => {
               onOpenCreateModal();
               handleClose();
@@ -67,7 +80,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       )}
 
-      <div className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
+      <nav
+        aria-label="Sidebar Navigation"
+        className="flex-1 px-3 py-4 space-y-1 overflow-y-auto"
+      >
         <NavLink to={dashboardRoute} onClick={handleClose} className={linkClass}>
           <div className="flex items-center gap-3">
             <LayoutDashboard className="w-4 h-4 text-slate-400 shrink-0" />
@@ -83,6 +99,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <span className="font-mono tabular-nums text-[11px] px-2 py-0.5 rounded bg-slate-800 text-slate-400">
             {authorizations.length}
           </span>
+        </NavLink>
+
+        <NavLink to="/documents" onClick={handleClose} className={linkClass}>
+          <div className="flex items-center gap-3">
+            <FolderOpen className="w-4 h-4 text-slate-400 shrink-0" />
+            <span>Documents</span>
+          </div>
+        </NavLink>
+
+        <NavLink to="/profile" onClick={handleClose} className={linkClass}>
+          <div className="flex items-center gap-3">
+            <UserCircle className="w-4 h-4 text-slate-400 shrink-0" />
+            <span>My Profile</span>
+          </div>
         </NavLink>
 
         {['HOSPITAL_STAFF', 'INSURANCE_REVIEWER', 'ADMIN'].includes(currentRole) && (
@@ -163,10 +193,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <span>Schema &amp; ER Diagram</span>
               </div>
             </NavLink>
+            <NavLink to="/admin/integrations" onClick={handleClose} className={linkClass}>
+              <div className="flex items-center gap-3">
+                <FileSpreadsheet className="w-4 h-4 text-slate-400 shrink-0" />
+                <span>Google Sheets Sync</span>
+              </div>
+            </NavLink>
+            <NavLink to="/admin/emails" onClick={handleClose} className={linkClass}>
+              <div className="flex items-center gap-3">
+                <Mail className="w-4 h-4 text-slate-400 shrink-0" />
+                <span>Email Notifications</span>
+              </div>
+            </NavLink>
           </div>
         )}
-
-      </div>
+      </nav>
 
       <div className="p-3 m-3 rounded-lg bg-slate-950/80 border border-slate-800/70 text-[11px] text-slate-400 leading-relaxed shrink-0">
         <span className="text-teal-400 font-semibold block mb-0.5">Protected Healthcare Session</span>
@@ -177,51 +218,70 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   return (
     <>
-      <aside className="hidden lg:flex w-64 bg-slate-900 text-slate-300 flex-col shrink-0 border-r border-slate-800 min-h-[calc(100vh-4rem)]">
-        {sidebarContent}
+      {/* Desktop: Sticky static rail directly below header; stops automatically at the top boundary of the full-width footer */}
+      <aside
+        aria-hidden={!isDesktopOpen}
+        inert={!isDesktopOpen ? true : undefined}
+        className={`hidden lg:flex flex-col sticky top-16 self-start h-[calc(100vh-4rem)] shrink-0 bg-slate-900 text-slate-300 z-20 overflow-hidden transition-[width,opacity,transform] duration-[260ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+          isDesktopOpen
+            ? 'w-64 opacity-100 translate-x-0 border-r border-slate-800 shadow-sm'
+            : 'w-0 opacity-0 -translate-x-full border-r-0 pointer-events-none'
+        }`}
+      >
+        <div className="w-64 h-full flex flex-col min-h-0">
+          {sidebarContent}
+        </div>
       </aside>
 
-      {isOpenMobile && (
-        <div className="fixed inset-0 z-50 lg:hidden flex">
-          <div onClick={onCloseMobile} className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs" aria-hidden="true" />
-          <div className="relative w-72 max-w-[85vw] bg-slate-900 text-slate-300 flex flex-col h-full shadow-2xl z-10 border-r border-slate-800">
-            <div className="h-16 px-4 border-b border-slate-800 flex items-center justify-between shrink-0">
-              <AuthFlowLogo size="sm" showWordmark={true} />
-              <button
-                onClick={onCloseMobile}
-                aria-label="Close navigation drawer"
-                className="p-2 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            {currentUser && (
-              <div className="px-4 py-3 bg-slate-950/50 border-b border-slate-800/70 flex items-center gap-3 shrink-0">
-                {currentUser.avatarUrl && !avatarError ? (
-                  <img
-                    src={currentUser.avatarUrl}
-                    alt={`${currentUser.firstName} ${currentUser.lastName}`}
-                    referrerPolicy="no-referrer"
-                    onError={() => setAvatarError(true)}
-                    className="w-8 h-8 rounded-full object-cover border border-slate-700"
-                  />
-                ) : (
-                  <div className="w-8 h-8 rounded-full bg-teal-600 text-white flex items-center justify-center text-xs font-bold font-mono">
-                    {currentUser.firstName[0]}{currentUser.lastName[0]}
-                  </div>
-                )}
-                <div className="min-w-0 flex-1">
-                  <div className="text-xs font-semibold text-white truncate">
-                    {currentUser.firstName} {currentUser.lastName}
-                  </div>
-                  <div className="text-[10px] text-teal-400 font-mono">{currentUser.role}</div>
-                </div>
-              </div>
-            )}
-            <div className="flex-1 overflow-y-auto">{sidebarContent}</div>
+      {/* Mobile & Tablet: Smooth overlay slide-out drawer */}
+      <div
+        className={`fixed inset-0 z-50 lg:hidden flex transition-opacity duration-[240ms] ${
+          isOpenMobile ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
+        }`}
+        aria-hidden={!isOpenMobile}
+      >
+        <div
+          onClick={onCloseMobile}
+          className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs"
+          aria-hidden="true"
+        />
+        <div
+          inert={!isOpenMobile ? true : undefined}
+          className={`relative w-72 max-w-[85vw] bg-slate-900 text-slate-300 flex flex-col h-full shadow-2xl z-10 border-r border-slate-800 transition-transform duration-[260ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+            isOpenMobile ? 'translate-x-0' : '-translate-x-full'
+          }`}
+        >
+          <div className="h-16 px-4 border-b border-slate-800 flex items-center justify-between shrink-0">
+            <AuthFlowLogo size="sm" showWordmark={true} theme="dark" />
+            <button
+              type="button"
+              onClick={onCloseMobile}
+              aria-label="Close navigation drawer"
+              className="p-2 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
           </div>
+          {currentUser && (
+            <div className="px-4 py-3 bg-slate-950/50 border-b border-slate-800/70 flex items-center gap-3 shrink-0">
+              <UserAvatar
+                avatarUrl={currentUser.avatarUrl}
+                firstName={currentUser.firstName}
+                lastName={currentUser.lastName}
+                alt={`${currentUser.firstName} ${currentUser.lastName}`}
+                className="w-8 h-8 rounded-full bg-teal-600 text-white border border-slate-700 flex items-center justify-center text-xs font-bold font-mono overflow-hidden shrink-0"
+              />
+              <div className="min-w-0 flex-1">
+                <div className="text-xs font-semibold text-white truncate">
+                  {currentUser.firstName} {currentUser.lastName}
+                </div>
+                <div className="text-[10px] text-teal-400 font-mono">{currentUser.role}</div>
+              </div>
+            </div>
+          )}
+          <div className="flex-1 overflow-y-auto">{sidebarContent}</div>
         </div>
-      )}
+      </div>
     </>
   );
 };

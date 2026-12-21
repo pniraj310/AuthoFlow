@@ -12,7 +12,6 @@ import {
 } from '../types';
 import { AuthService } from '../services/authService';
 import {
-  INITIAL_NOTIFICATIONS,
   INITIAL_QUEUE_RULES,
   INITIAL_SLA_RULES
 } from '../data/mockData';
@@ -26,6 +25,7 @@ interface AuthFlowContextType {
 
   authenticateSession: (token: string, user: User, role: UserRole) => void;
   refreshUserSession: () => Promise<void>;
+  dismissWelcomeBanner: () => Promise<void>;
   logout: () => Promise<void>;
 
   authorizations: PriorAuthorization[];
@@ -34,8 +34,9 @@ interface AuthFlowContextType {
 
   notifications: AppNotification[];
   unreadNotificationCount: number;
-  markNotificationAsRead: (id: string) => void;
-  markAllNotificationsAsRead: () => void;
+  loadNotifications: () => Promise<void>;
+  markNotificationAsRead: (id: string) => Promise<void>;
+  markAllNotificationsAsRead: () => Promise<void>;
 
   auditLogs: AuditLogEntry[];
   refreshAuditLogs: () => Promise<void>;
@@ -69,14 +70,28 @@ export const AuthFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const [authorizations, setAuthorizations] = useState<PriorAuthorization[]>([]);
   const [selectedAuthId, setSelectedAuthId] = useState<string | null>(null);
-  const [notifications, setNotifications] = useState<AppNotification[]>(INITIAL_NOTIFICATIONS);
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [unreadNotificationCount, setUnreadNotificationCount] = useState(0);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [queueRules, setQueueRules] = useState<QueueRuleConfig>(INITIAL_QUEUE_RULES);
   const [slaRules, setSlaRules] = useState<SlaRuleConfig>(INITIAL_SLA_RULES);
 
+  const loadNotifications = useCallback(async () => {
+    try {
+      const data = await AuthService.fetchNotifications();
+      setNotifications(data.items);
+      setUnreadNotificationCount(data.unreadCount);
+    } catch {
+      // Errors handled silently if session expires
+    }
+  }, []);
+
   const loadProtectedData = useCallback(async (role: UserRole) => {
     try {
-      const authList = await AuthService.fetchAuthorizations();
+      const [authList] = await Promise.all([
+        AuthService.fetchAuthorizations(),
+        loadNotifications()
+      ]);
       setAuthorizations(authList);
       if (authList.length > 0) {
         setSelectedAuthId(prev => prev || authList[0].id);
@@ -88,7 +103,7 @@ export const AuthFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     } catch {
       // Errors handled silently if session expires
     }
-  }, []);
+  }, [loadNotifications]);
 
   // Attempt silent cookie-based session hydration on app load
   useEffect(() => {
@@ -106,6 +121,8 @@ export const AuthFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         } else {
           setIsAuthenticated(false);
           setCurrentUser(null);
+          setNotifications([]);
+          setUnreadNotificationCount(0);
         }
       } finally {
         if (active) setAuthInitializing(false);
@@ -115,6 +132,15 @@ export const AuthFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       active = false;
     };
   }, [loadProtectedData]);
+
+  // Poll persisted notifications every 45 seconds while authenticated
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    const timer = window.setInterval(() => {
+      void loadNotifications();
+    }, 45000);
+    return () => window.clearInterval(timer);
+  }, [isAuthenticated, loadNotifications]);
 
   const authenticateSession = useCallback((token: string, user: User, role: UserRole) => {
     AuthService.setSession(token, user);
@@ -131,6 +157,19 @@ export const AuthFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setCurrentRole(me.role);
   }, []);
 
+  const dismissWelcomeBanner = useCallback(async () => {
+    try {
+      const res = await AuthService.dismissWelcomeBanner();
+      setCurrentUser(prev =>
+        prev
+          ? { ...prev, showWelcome: false, welcomeShownAt: res.welcomeShownAt }
+          : prev
+      );
+    } catch {
+      // Keep banner visible if persisting dismissal failed
+    }
+  }, []);
+
   const logout = useCallback(async (): Promise<void> => {
     await AuthService.logout();
     setAuthToken(null);
@@ -138,6 +177,8 @@ export const AuthFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setIsAuthenticated(false);
     setAuthorizations([]);
     setAuditLogs([]);
+    setNotifications([]);
+    setUnreadNotificationCount(0);
     setSelectedAuthId(null);
   }, []);
 
@@ -149,29 +190,11 @@ export const AuthFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const actorDisplayName = currentUser ? `${currentUser.firstName} ${currentUser.lastName}` : 'System';
 
-  const sendNotification = useCallback((
-    targetRole: UserRole,
-    title: string,
-    message: string,
-    type: AppNotification['type'],
-    referencePaNumber?: string
-  ) => {
-    const notif: AppNotification = {
-      id: `notif-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-      targetRole,
-      title,
-      message,
-      type,
-      referencePaNumber,
-      isRead: false,
-      createdAt: new Date().toISOString()
-    };
-    setNotifications(prev => [notif, ...prev]);
-  }, []);
-
   const persistAuthorizationUpdate = useCallback((updated: PriorAuthorization) => {
-    void AuthService.updateAuthorizationApi(updated.id, updated).catch(() => {});
-  }, []);
+    void AuthService.updateAuthorizationApi(updated.id, updated)
+      .then(() => loadNotifications())
+      .catch(() => {});
+  }, [loadNotifications]);
 
   const recalculateQueue = useCallback(() => {
     setAuthorizations(prev =>
@@ -257,9 +280,11 @@ export const AuthFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     setAuthorizations(prev => [newAuth, ...prev]);
     setSelectedAuthId(id);
-    void AuthService.createAuthorizationApi(newAuth).catch(() => {});
+    void AuthService.createAuthorizationApi(newAuth)
+      .then(() => loadNotifications())
+      .catch(() => {});
     return id;
-  }, [authorizations.length, currentUser, actorDisplayName]);
+  }, [authorizations.length, currentUser, actorDisplayName, loadNotifications]);
 
   const submitAuthorization = useCallback((id: string) => {
     setAuthorizations(prev =>
@@ -280,11 +305,10 @@ export const AuthFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           ]
         };
         persistAuthorizationUpdate(updated);
-        sendNotification('HOSPITAL_STAFF', 'New Authorization Submitted', `Request ${a.paNumber} submitted for ${a.patientName}.`, 'STATUS_UPDATE', a.paNumber);
         return updated;
       })
     );
-  }, [actorDisplayName, persistAuthorizationUpdate, sendNotification]);
+  }, [actorDisplayName, persistAuthorizationUpdate]);
 
   const triggerAiVerification = useCallback(async (id: string) => {
     setAuthorizations(prev =>
@@ -368,11 +392,10 @@ export const AuthFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           ]
         };
         persistAuthorizationUpdate(updated);
-        sendNotification('INSURANCE_REVIEWER', 'Intake AI Verification Complete', `Case ${a.paNumber} is ready for clinical review.`, 'STATUS_UPDATE', a.paNumber);
         return updated;
       })
     );
-  }, [persistAuthorizationUpdate, sendNotification]);
+  }, [persistAuthorizationUpdate]);
 
   const approveAuthorization = useCallback((id: string, reason?: string) => {
     const decisionReason = reason || 'Meets evidence-based medical necessity clinical guidelines';
@@ -397,11 +420,10 @@ export const AuthFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           ]
         };
         persistAuthorizationUpdate(updated);
-        sendNotification('PATIENT', 'Authorization Approved', `Your prior authorization ${a.paNumber} has been approved.`, 'STATUS_UPDATE', a.paNumber);
         return updated;
       })
     );
-  }, [actorDisplayName, persistAuthorizationUpdate, sendNotification]);
+  }, [actorDisplayName, persistAuthorizationUpdate]);
 
   const denyAuthorization = useCallback((id: string, reason: string) => {
     setAuthorizations(prev =>
@@ -425,11 +447,10 @@ export const AuthFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           ]
         };
         persistAuthorizationUpdate(updated);
-        sendNotification('DOCTOR', 'Authorization Request Denied', `Authorization ${a.paNumber} was denied. Reason: ${reason}.`, 'ACTION_REQUIRED', a.paNumber);
         return updated;
       })
     );
-  }, [actorDisplayName, persistAuthorizationUpdate, sendNotification]);
+  }, [actorDisplayName, persistAuthorizationUpdate]);
 
   const requestAdditionalInfo = useCallback((id: string, message: string) => {
     setAuthorizations(prev =>
@@ -453,11 +474,10 @@ export const AuthFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           ]
         };
         persistAuthorizationUpdate(updated);
-        sendNotification('DOCTOR', 'Additional Information Required', `Reviewer requested details for ${a.paNumber}.`, 'ACTION_REQUIRED', a.paNumber);
         return updated;
       })
     );
-  }, [actorDisplayName, persistAuthorizationUpdate, sendNotification]);
+  }, [actorDisplayName, persistAuthorizationUpdate]);
 
   const resubmitAuthorization = useCallback((id: string, newDocument?: AuthDocument) => {
     setAuthorizations(prev =>
@@ -480,11 +500,10 @@ export const AuthFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           ]
         };
         persistAuthorizationUpdate(updated);
-        sendNotification('INSURANCE_REVIEWER', 'Authorization Resubmitted', `Case ${a.paNumber} resubmitted with supporting documents.`, 'ACTION_REQUIRED', a.paNumber);
         return updated;
       })
     );
-  }, [actorDisplayName, persistAuthorizationUpdate, sendNotification]);
+  }, [actorDisplayName, persistAuthorizationUpdate]);
 
   const scheduleTreatment = useCallback((id: string, date: string) => {
     setAuthorizations(prev =>
@@ -507,11 +526,10 @@ export const AuthFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           ]
         };
         persistAuthorizationUpdate(updated);
-        sendNotification('PATIENT', 'Procedure Scheduled', `Your procedure ${a.procedureName} is scheduled for ${new Date(date).toLocaleDateString()}.`, 'STATUS_UPDATE', a.paNumber);
         return updated;
       })
     );
-  }, [actorDisplayName, persistAuthorizationUpdate, sendNotification]);
+  }, [actorDisplayName, persistAuthorizationUpdate]);
 
   const appealDenial = useCallback((id: string, justification: string) => {
     setAuthorizations(prev =>
@@ -534,11 +552,10 @@ export const AuthFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           ]
         };
         persistAuthorizationUpdate(updated);
-        sendNotification('INSURANCE_REVIEWER', 'Denial Appealed', `Formal appeal submitted for ${a.paNumber}.`, 'ACTION_REQUIRED', a.paNumber);
         return updated;
       })
     );
-  }, [actorDisplayName, persistAuthorizationUpdate, sendNotification]);
+  }, [actorDisplayName, persistAuthorizationUpdate]);
 
   const uploadDocumentToAuth = useCallback((
     id: string,
@@ -563,17 +580,31 @@ export const AuthFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     );
   }, [persistAuthorizationUpdate]);
 
-  const markNotificationAsRead = useCallback((id: string) => {
-    setNotifications(prev => prev.map(n => n.id === id ? { ...n, isRead: true } : n));
+  const markNotificationAsRead = useCallback(async (id: string) => {
+    try {
+      const res = await AuthService.markNotificationRead(id);
+      setNotifications(prev => {
+        const next = prev.map(n =>
+          n.id === id ? { ...n, isRead: true, readAt: res.readAt } : n
+        );
+        setUnreadNotificationCount(next.filter(n => !n.isRead).length);
+        return next;
+      });
+    } catch {
+      // Leave state unchanged if backend rejects or fails
+    }
   }, []);
 
-  const markAllNotificationsAsRead = useCallback(() => {
-    setNotifications(prev => prev.map(n => ({ ...n, isRead: true })));
+  const markAllNotificationsAsRead = useCallback(async () => {
+    try {
+      await AuthService.markAllNotificationsRead();
+      const now = new Date().toISOString();
+      setNotifications(prev => prev.map(n => ({ ...n, isRead: true, readAt: n.readAt || now })));
+      setUnreadNotificationCount(0);
+    } catch {
+      // Leave state unchanged if backend rejects or fails
+    }
   }, []);
-
-  const unreadNotificationCount = notifications.filter(
-    n => !n.isRead && (n.targetRole === currentRole || !n.targetRole)
-  ).length;
 
   const selectedAuth = authorizations.find(a => a.id === selectedAuthId) || authorizations[0] || null;
 
@@ -587,12 +618,14 @@ export const AuthFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         authToken,
         authenticateSession,
         refreshUserSession,
+        dismissWelcomeBanner,
         logout,
         authorizations,
         selectedAuth,
         setSelectedAuthId,
         notifications,
         unreadNotificationCount,
+        loadNotifications,
         markNotificationAsRead,
         markAllNotificationsAsRead,
         auditLogs,

@@ -14,7 +14,19 @@ import {
   QueueRuleConfig,
   SlaRuleConfig,
   SecurityPolicyConfig,
-  DatabaseSchemaSnapshot
+  DatabaseSchemaSnapshot,
+  NotificationListResponse,
+  UserProfileData,
+  StoredDocumentRecord,
+  GoogleWorkspaceStatusResponse,
+  GoogleIntegrationStatus,
+  SheetsSyncResult,
+  DocumentAuditLogEntry,
+  UserPreferences,
+  DocumentRequestRecord,
+  EmailNotificationListResponse,
+  SupportTicketRecord,
+  SupportTicketCreateResponse
 } from '../types';
 
 export const ROLE_DASHBOARD_ROUTES: Record<UserRole, string> = {
@@ -86,7 +98,24 @@ async function parseErrorMessage(response: Response, fallback: string): Promise<
   return err.message;
 }
 
-const API_BASE_URL = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
+const AI_STUDIO_ORIGIN = 'https://authflow-ai-prior-authorization-platform.ai.studio';
+
+function resolveApiBaseUrl(): string {
+  const configured = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    const currentOrigin = window.location.origin.replace(/\/+$/, '');
+    const isAiStudioHost =
+      currentOrigin === AI_STUDIO_ORIGIN ||
+      currentOrigin.endsWith('.ai.studio') ||
+      /^https:\/\/ais-(dev|pre)-[a-z0-9-]+\.run\.app$/i.test(currentOrigin);
+    if (isAiStudioHost) {
+      return currentOrigin;
+    }
+  }
+  return configured;
+}
+
+export const API_BASE_URL = resolveApiBaseUrl();
 
 function apiUrl(path: string): string {
   if (!path.startsWith('/') || !API_BASE_URL) return path;
@@ -119,15 +148,32 @@ async function apiFetch(input: string, init: RequestInit = {}, retryOn401 = true
     input.startsWith('/api/auth/bootstrap-admin');
 
   if (response.status === 401 && retryOn401 && !skipRefresh) {
-    const refreshed = await AuthService.refreshSession();
-    if (refreshed?.token) {
-      const retryHeaders = new Headers(headers);
-      retryHeaders.set('Authorization', `Bearer ${refreshed.token}`);
-      return fetch(targetUrl, {
-        ...init,
-        headers: retryHeaders,
-        credentials: 'include'
-      });
+    // Do not refresh the AuthFlow JWT when the 401 came from a missing/expired Google OAuth token.
+    let isGoogleTokenError = false;
+    try {
+      const contentType = response.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        const cloned = await response.clone().json();
+        const code = typeof cloned?.code === 'string' ? cloned.code : '';
+        if (code.startsWith('GOOGLE_TOKEN_')) {
+          isGoogleTokenError = true;
+        }
+      }
+    } catch {
+      // Ignore JSON parse errors and proceed with normal session refresh check.
+    }
+
+    if (!isGoogleTokenError) {
+      const refreshed = await AuthService.refreshSession();
+      if (refreshed?.token) {
+        const retryHeaders = new Headers(headers);
+        retryHeaders.set('Authorization', `Bearer ${refreshed.token}`);
+        return fetch(targetUrl, {
+          ...init,
+          headers: retryHeaders,
+          credentials: 'include'
+        });
+      }
     }
   }
 
@@ -588,6 +634,428 @@ export class AuthService {
   static async fetchDatabaseSchema(): Promise<DatabaseSchemaSnapshot> {
     const res = await apiFetch('/api/admin/schema');
     if (!res.ok) throw new Error(await parseErrorMessage(res, 'Unable to inspect live database schema.'));
+    return res.json();
+  }
+
+  // ============================================================
+  // NOTIFICATIONS, WELCOME STATE & ADMIN ANNOUNCEMENTS
+  // ============================================================
+
+  static async fetchNotifications(): Promise<NotificationListResponse> {
+    const res = await apiFetch('/api/notifications');
+    if (!res.ok) throw new Error(await parseErrorMessage(res, 'Unable to load notifications.'));
+    return res.json();
+  }
+
+  static async markNotificationRead(id: string): Promise<{ success: boolean; id: string; isRead: boolean; readAt: string }> {
+    const res = await apiFetch(`/api/notifications/${encodeURIComponent(id)}/read`, {
+      method: 'PATCH'
+    });
+    if (!res.ok) throw new Error(await parseErrorMessage(res, 'Unable to mark notification as read.'));
+    return res.json();
+  }
+
+  static async markAllNotificationsRead(): Promise<{ success: boolean }> {
+    const res = await apiFetch('/api/notifications/read-all', {
+      method: 'POST'
+    });
+    if (!res.ok) throw new Error(await parseErrorMessage(res, 'Unable to mark all notifications as read.'));
+    return res.json();
+  }
+
+  static async dismissWelcomeBanner(): Promise<{ success: boolean; welcomeShownAt: string }> {
+    const res = await apiFetch('/api/notifications/welcome-seen', {
+      method: 'POST'
+    });
+    if (!res.ok) throw new Error(await parseErrorMessage(res, 'Unable to update welcome preference.'));
+    return res.json();
+  }
+
+  static async sendAdminAnnouncement(payload: {
+    title: string;
+    message: string;
+    targetRole: string;
+    sendEmail: boolean;
+  }): Promise<{
+    success: boolean;
+    id: string;
+    targetRole: string;
+    emailSentCount: number;
+    emailFailedCount: number;
+  }> {
+    const res = await apiFetch('/api/admin/announcements', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) throw new Error(await parseErrorMessage(res, 'Unable to publish announcement.'));
+    return res.json();
+  }
+
+  // ============================================================
+  // PROFILE MANAGEMENT APIs
+  // ============================================================
+
+  static async fetchProfile(): Promise<UserProfileData> {
+    const res = await apiFetch('/api/profile');
+    if (!res.ok) throw await buildApiError(res, 'Unable to load profile.');
+    return res.json();
+  }
+
+  static async updateProfile(payload: Partial<UserProfileData>): Promise<UserProfileData> {
+    const res = await apiFetch('/api/profile', {
+      method: 'PUT',
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) throw await buildApiError(res, 'Unable to save profile.');
+    return res.json();
+  }
+
+  static async uploadProfileAvatar(payload: {
+    fileName: string;
+    mimeType: string;
+    dataBase64: string;
+  }): Promise<{ success: boolean; avatarUrl: string; mimeType: string; sizeBytes: number }> {
+    const res = await apiFetch('/api/profile/avatar', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) throw await buildApiError(res, 'Unable to upload profile picture.');
+    return res.json();
+  }
+
+  static async removeProfileAvatar(): Promise<{ success: boolean; avatarUrl: null }> {
+    const res = await apiFetch('/api/profile/avatar', { method: 'DELETE' });
+    if (!res.ok) throw await buildApiError(res, 'Unable to remove profile picture.');
+    return res.json();
+  }
+
+  static async fetchAvatarBlob(avatarUrl: string): Promise<Blob> {
+    const res = await apiFetch(avatarUrl, { cache: 'no-store' });
+    if (!res.ok) throw await buildApiError(res, 'Unable to load profile picture.');
+    return res.blob();
+  }
+
+  static async fetchAdminUserProfile(userId: string): Promise<UserProfileData> {
+    const res = await apiFetch(`/api/admin/users/${encodeURIComponent(userId)}/profile`);
+    if (!res.ok) throw await buildApiError(res, 'Unable to load user profile.');
+    return res.json();
+  }
+
+  static async updateAdminUserProfile(userId: string, payload: Partial<UserProfileData>): Promise<UserProfileData> {
+    const res = await apiFetch(`/api/admin/users/${encodeURIComponent(userId)}/profile`, {
+      method: 'PUT',
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) throw await buildApiError(res, 'Unable to update user profile.');
+    return res.json();
+  }
+
+  // ============================================================
+  // DOCUMENTS & GOOGLE DRIVE / SHEETS APIs
+  // ============================================================
+
+  static async fetchDocuments(): Promise<StoredDocumentRecord[]> {
+    const res = await apiFetch('/api/documents');
+    if (!res.ok) throw await buildApiError(res, 'Unable to load documents.');
+    return res.json();
+  }
+
+  static async uploadDocument(
+    payload: {
+      title: string;
+      category: string;
+      authorizationId?: string | null;
+      documentRequestId?: string | null;
+      fileName: string;
+      mimeType: string;
+      dataBase64: string;
+      useGoogleDrive?: boolean;
+    },
+    googleAccessToken?: string | null
+  ): Promise<StoredDocumentRecord> {
+    const headers: Record<string, string> = {};
+    if (googleAccessToken) headers['X-Google-Access-Token'] = googleAccessToken;
+    const res = await apiFetch('/api/documents', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) throw await buildApiError(res, 'Unable to upload document.');
+    return res.json();
+  }
+
+  static async fetchDocumentBlob(
+    id: string,
+    options?: { download?: boolean; googleAccessToken?: string | null }
+  ): Promise<Blob> {
+    const headers: Record<string, string> = {};
+    if (options?.googleAccessToken) headers['X-Google-Access-Token'] = options.googleAccessToken;
+    const q = options?.download ? '?download=1' : '';
+    const res = await apiFetch(`/api/documents/${encodeURIComponent(id)}/content${q}`, { headers });
+    if (!res.ok) throw await buildApiError(res, 'Unable to access document file.');
+    return res.blob();
+  }
+
+  static async deleteDocument(
+    id: string,
+    googleAccessToken?: string | null
+  ): Promise<{ success: boolean; driveDeleted: boolean; warning?: string | null }> {
+    const headers: Record<string, string> = {};
+    if (googleAccessToken) headers['X-Google-Access-Token'] = googleAccessToken;
+    const res = await apiFetch(`/api/documents/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers
+    });
+    if (!res.ok) throw await buildApiError(res, 'Unable to delete document.');
+    return res.json();
+  }
+
+  static async fetchGoogleIntegrationStatus(): Promise<GoogleWorkspaceStatusResponse> {
+    const res = await apiFetch('/api/integrations/google/status');
+    if (!res.ok) throw await buildApiError(res, 'Unable to load Google integration status.');
+    return res.json();
+  }
+
+  static async connectGoogleDrive(
+    googleAccessToken: string,
+    connectedEmail?: string
+  ): Promise<{ success: boolean; drive: GoogleIntegrationStatus }> {
+    const res = await apiFetch('/api/integrations/google/drive/connect', {
+      method: 'POST',
+      headers: { 'X-Google-Access-Token': googleAccessToken },
+      body: JSON.stringify({ connectedEmail })
+    });
+    if (!res.ok) throw await buildApiError(res, 'Unable to connect Google Drive.');
+    return res.json();
+  }
+
+  static async disconnectGoogleDrive(): Promise<void> {
+    const res = await apiFetch('/api/integrations/google/drive', { method: 'DELETE' });
+    if (!res.ok) throw await buildApiError(res, 'Unable to disconnect Google Drive.');
+  }
+
+  static async exportToGoogleSheets(
+    googleAccessToken: string,
+    payload: {
+      dateFrom?: string | null;
+      dateTo?: string | null;
+      createNew?: boolean;
+      autoSyncEnabled?: boolean;
+      connectedEmail?: string;
+    }
+  ): Promise<{ success: boolean; syncResult: SheetsSyncResult; sheets: GoogleIntegrationStatus }> {
+    const res = await apiFetch('/api/integrations/google/sheets/export', {
+      method: 'POST',
+      headers: { 'X-Google-Access-Token': googleAccessToken },
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) throw await buildApiError(res, 'Unable to export to Google Sheets.');
+    return res.json();
+  }
+
+  static async updateGoogleSheetsConfig(payload: {
+    autoSyncEnabled?: boolean;
+    dateFrom?: string | null;
+    dateTo?: string | null;
+  }): Promise<{ success: boolean; sheets: GoogleIntegrationStatus }> {
+    const res = await apiFetch('/api/integrations/google/sheets/config', {
+      method: 'PATCH',
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) throw await buildApiError(res, 'Unable to update Google Sheets settings.');
+    return res.json();
+  }
+
+  static async disconnectGoogleSheets(): Promise<void> {
+    const res = await apiFetch('/api/integrations/google/sheets', { method: 'DELETE' });
+    if (!res.ok) throw await buildApiError(res, 'Unable to disconnect Google Sheets.');
+  }
+
+  static async fetchGoogleSheetsInfo(): Promise<{ sheets: GoogleIntegrationStatus | null }> {
+    const res = await apiFetch('/api/integrations/google/sheets');
+    if (!res.ok) throw await buildApiError(res, 'Unable to load Google Sheets details.');
+    return res.json();
+  }
+
+  static async createGoogleSheetsTracker(
+    googleAccessToken: string,
+    payload: {
+      dateFrom?: string | null;
+      dateTo?: string | null;
+      replace?: boolean;
+      autoSyncEnabled?: boolean;
+      connectedEmail?: string;
+    } = {}
+  ): Promise<{ success: boolean; syncResult: SheetsSyncResult; sheets: GoogleIntegrationStatus }> {
+    const res = await apiFetch('/api/integrations/google/sheets/create', {
+      method: 'POST',
+      headers: { 'X-Google-Access-Token': googleAccessToken },
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) throw await buildApiError(res, 'Unable to create Google Sheets tracking spreadsheet.');
+    return res.json();
+  }
+
+  static async downloadExcelWorkbook(params?: {
+    dateFrom?: string | null;
+    dateTo?: string | null;
+  }): Promise<{ blob: Blob; fileName: string }> {
+    const qs = new URLSearchParams();
+    if (params?.dateFrom) qs.set('dateFrom', params.dateFrom);
+    if (params?.dateTo) qs.set('dateTo', params.dateTo);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const res = await apiFetch(`/api/integrations/excel/export${suffix}`);
+    if (!res.ok) throw await buildApiError(res, 'Unable to generate Excel (.xlsx) workbook.');
+    const disposition = res.headers.get('content-disposition') || '';
+    const match = disposition.match(/filename="?([^";]+)"?/i);
+    const fileName = match?.[1] || `authflow-prior-authorizations-${new Date().toISOString().slice(0, 10)}.xlsx`;
+    const blob = await res.blob();
+    return { blob, fileName };
+  }
+
+  static async fetchDocumentAuditLogs(): Promise<DocumentAuditLogEntry[]> {
+    const res = await apiFetch('/api/admin/documents/audit');
+    if (!res.ok) throw await buildApiError(res, 'Unable to load document audit logs.');
+    return res.json();
+  }
+
+  // ============================================================
+  // USER PREFERENCES, THEME & EMAIL NOTIFICATIONS (V7)
+  // ============================================================
+
+  static async fetchPreferences(): Promise<UserPreferences> {
+    const res = await apiFetch('/api/preferences');
+    if (!res.ok) throw await buildApiError(res, 'Unable to load preferences.');
+    return res.json();
+  }
+
+  static async updatePreferences(
+    patch: Partial<Omit<UserPreferences, 'userId' | 'updatedAt'>>
+  ): Promise<UserPreferences> {
+    const res = await apiFetch('/api/preferences', {
+      method: 'PUT',
+      body: JSON.stringify(patch)
+    });
+    if (!res.ok) throw await buildApiError(res, 'Unable to save preferences.');
+    return res.json();
+  }
+
+  // ============================================================
+  // ADDITIONAL DOCUMENT REQUESTS (MODULE 12)
+  // ============================================================
+
+  static async createDocumentRequest(
+    authorizationId: string,
+    payload: {
+      documentName: string;
+      category: string;
+      reason: string;
+      instructions?: string;
+      dueDate?: string | null;
+      assignedUserId?: string | null;
+      assignedEmail?: string | null;
+    }
+  ): Promise<DocumentRequestRecord> {
+    const res = await apiFetch(`/api/authorizations/${encodeURIComponent(authorizationId)}/document-requests`, {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) throw await buildApiError(res, 'Unable to create document request.');
+    return res.json();
+  }
+
+  static async fetchDocumentRequests(params?: {
+    authorizationId?: string;
+    status?: 'PENDING' | 'FULFILLED' | 'CANCELLED';
+  }): Promise<DocumentRequestRecord[]> {
+    const qs = new URLSearchParams();
+    if (params?.authorizationId) qs.set('authorizationId', params.authorizationId);
+    if (params?.status) qs.set('status', params.status);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const res = await apiFetch(`/api/document-requests${suffix}`);
+    if (!res.ok) throw await buildApiError(res, 'Unable to load document requests.');
+    return res.json();
+  }
+
+  static async cancelDocumentRequest(id: string): Promise<DocumentRequestRecord> {
+    const res = await apiFetch(`/api/document-requests/${encodeURIComponent(id)}/cancel`, {
+      method: 'PATCH'
+    });
+    if (!res.ok) throw await buildApiError(res, 'Unable to cancel document request.');
+    return res.json();
+  }
+
+  // ============================================================
+  // ADMIN EMAIL NOTIFICATION MANAGEMENT (MODULE 13)
+  // ============================================================
+
+  static async fetchEmailNotificationLogs(params?: {
+    status?: string;
+    eventType?: string;
+  }): Promise<EmailNotificationListResponse> {
+    const qs = new URLSearchParams();
+    if (params?.status && params.status !== 'ALL') qs.set('status', params.status);
+    if (params?.eventType && params.eventType !== 'ALL') qs.set('eventType', params.eventType);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const res = await apiFetch(`/api/admin/email-notifications${suffix}`);
+    if (!res.ok) throw await buildApiError(res, 'Unable to load email notification logs.');
+    return res.json();
+  }
+
+  static async retryEmailNotification(
+    id: string
+  ): Promise<{ logId: string; status: string; sent: boolean; error?: string }> {
+    const res = await apiFetch(`/api/admin/email-notifications/${encodeURIComponent(id)}/retry`, {
+      method: 'POST'
+    });
+    if (!res.ok) throw await buildApiError(res, 'Unable to retry email notification.');
+    return res.json();
+  }
+
+  static async processEmailRetries(): Promise<{ checked: number; sent: number; failed: number }> {
+    const res = await apiFetch('/api/admin/email-notifications/process-retries', {
+      method: 'POST'
+    });
+    if (!res.ok) throw await buildApiError(res, 'Unable to process pending email retries.');
+    return res.json();
+  }
+
+  // ============================================================
+  // CONTACT SUPPORT TICKETS (MODULE 16)
+  // ============================================================
+
+  static async submitSupportTicket(payload: {
+    fullName: string;
+    email: string;
+    subject: string;
+    category: string;
+    message: string;
+    authorizationRef?: string;
+    website?: string;
+  }): Promise<SupportTicketCreateResponse> {
+    const res = await apiFetch('/api/support-tickets', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }, false);
+    if (!res.ok) throw await buildApiError(res, 'Unable to submit support request.');
+    return res.json();
+  }
+
+  static async fetchSupportTickets(): Promise<SupportTicketRecord[]> {
+    const res = await apiFetch('/api/support-tickets');
+    if (!res.ok) throw await buildApiError(res, 'Unable to load support requests.');
+    return res.json();
+  }
+
+  static async updateSupportTicketStatus(
+    id: string,
+    status: 'OPEN' | 'IN_REVIEW' | 'RESOLVED'
+  ): Promise<SupportTicketRecord> {
+    const res = await apiFetch(`/api/support-tickets/${encodeURIComponent(id)}/status`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status })
+    });
+    if (!res.ok) throw await buildApiError(res, 'Unable to update support ticket status.');
     return res.json();
   }
 }

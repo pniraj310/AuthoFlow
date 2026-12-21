@@ -34,23 +34,23 @@ export const AccessDeniedPage: React.FC<AccessDeniedPageProps> = ({ attemptedRol
         </div>
 
         <div className="space-y-2">
-          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-rose-100 text-rose-800 text-xs font-mono font-bold">
+          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-rose-100 text-rose-800 text-xs font-semibold">
             <Lock className="w-3.5 h-3.5" />
-            <span>HTTP 403 FORBIDDEN</span>
+            <span>Access Restricted (403)</span>
           </div>
-          <h1 className="text-2xl font-bold text-slate-900 tracking-tight">Access Denied</h1>
+          <h1 className="text-2xl font-bold text-slate-900 tracking-tight">You Don&apos;t Have Access to This Page</h1>
           <p className="text-xs text-slate-600 max-w-md mx-auto leading-relaxed">
-            Your authenticated role <strong className="font-mono text-slate-900 bg-slate-100 px-1.5 py-0.5 rounded">{currentRole}</strong> is not authorized to access this restricted resource.
+            Your account is signed in with the <strong className="font-semibold text-slate-900">{currentRole.replace(/_/g, ' ')}</strong> role, which does not include permission to view this area.
           </p>
         </div>
 
         <div className="bg-slate-50 rounded-xl border border-slate-200 p-4 text-left space-y-2 text-xs text-slate-600">
           <div className="flex items-center gap-2 font-semibold text-slate-800">
             <AlertTriangle className="w-4 h-4 text-amber-500" />
-            <span>Role-Based Access Control Policy</span>
+            <span>Need Different Access?</span>
           </div>
           <p className="text-[11px] leading-relaxed text-slate-500">
-            Server-side security policies restrict access to {attemptedRole ? `${attemptedRole} endpoints and workspaces` : 'this workspace'}. Contact an administrator if you require elevated privileges.
+            This area is reserved for authorized {attemptedRole ? attemptedRole.toLowerCase().replace(/_/g, ' ') : 'team'} accounts. If you believe you should have access, please contact your system administrator.
           </p>
         </div>
 

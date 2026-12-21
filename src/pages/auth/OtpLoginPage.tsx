@@ -27,6 +27,7 @@ export const OtpLoginPage: React.FC = () => {
   const [cooldown, setCooldown] = useState(0);
   const [loading, setLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState<string | null>(null);
   const [infoMessage, setInfoMessage] = useState<string | null>(null);
   const [authConfig, setAuthConfig] = useState<AuthConfigResponse | null>(null);
 
@@ -54,6 +55,7 @@ export const OtpLoginPage: React.FC = () => {
   const handleSendOtp = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     setErrorMessage(null);
+    setErrorCode(null);
     setInfoMessage(null);
 
     if (!trimmedEmail) {
@@ -76,6 +78,7 @@ export const OtpLoginPage: React.FC = () => {
       if (apiErr?.retryAfterSeconds) {
         setCooldown(apiErr.retryAfterSeconds);
       }
+      setErrorCode(apiErr?.code || null);
       setErrorMessage(err?.message || 'Unable to send OTP verification code.');
     } finally {
       setLoading(false);
@@ -165,7 +168,19 @@ export const OtpLoginPage: React.FC = () => {
           {errorMessage && (
             <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 text-xs flex items-start gap-2">
               <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-              <span className="font-medium">{errorMessage}</span>
+              <div className="font-medium space-y-1">
+                <span>{errorMessage}</span>
+                {errorCode === 'EMAIL_NOT_VERIFIED' && (
+                  <div>
+                    <Link
+                      to="/verify-email"
+                      className="inline-block font-semibold text-teal-700 underline hover:text-teal-900"
+                    >
+                      Go to email verification &rarr;
+                    </Link>
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
@@ -187,6 +202,13 @@ export const OtpLoginPage: React.FC = () => {
                     className="w-full pl-9 pr-3 py-2.5 text-xs rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-teal-500"
                   />
                 </div>
+                <p className="text-[11px] text-slate-500 mt-1.5">
+                  Available for all active, verified accounts. Newly registered?{' '}
+                  <Link to="/verify-email" className="font-semibold text-teal-700 hover:underline">
+                    Verify your email
+                  </Link>{' '}
+                  first.
+                </p>
               </div>
 
               <button

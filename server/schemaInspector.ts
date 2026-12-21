@@ -124,6 +124,42 @@ const TABLE_METADATA: Record<string, { domain: SchemaDomain; summary: string }> 
   system_settings: {
     domain: 'Governance',
     summary: 'Key-value JSON configuration store for smart queue weights, SLA thresholds, security policies, and migration markers.'
+  },
+  user_profiles: {
+    domain: 'Identity & RBAC',
+    summary: 'Extended personal and role-specific profile details (patient emergency contact, doctor credentials, hospital contact, admin profile).'
+  },
+  user_documents: {
+    domain: 'Clinical Core',
+    summary: 'Metadata for uploaded medical PDFs linked to users and prior authorizations (Drive file ID or private local key, hash, scan status).'
+  },
+  google_integrations: {
+    domain: 'Governance',
+    summary: 'Non-secret Google Drive folder and Google Sheets tracker metadata, auto-sync toggle, and last sync status.'
+  },
+  document_audit_logs: {
+    domain: 'Governance',
+    summary: 'Immutable audit trail for document upload, preview, download, and deletion events.'
+  },
+  user_preferences: {
+    domain: 'Identity & RBAC',
+    summary: 'Per-user UI theme preference (light/dark/system) and email notification toggles.'
+  },
+  document_requests: {
+    domain: 'Clinical Core',
+    summary: 'Additional document requests issued by doctors, reviewers, staff, or admins linked to prior authorizations.'
+  },
+  email_notification_logs: {
+    domain: 'Governance',
+    summary: 'Persistent transactional email queue & delivery audit log with idempotency keys and retry tracking.'
+  },
+  support_tickets: {
+    domain: 'Governance',
+    summary: 'User-submitted Contact Support inquiries with unique ticket references, statuses, and rate-limited intake.'
+  },
+  user_avatars: {
+    domain: 'Identity & RBAC',
+    summary: 'Persistent base64-encoded user profile picture storage (PNG/JPEG/WebP, max 2 MB, SHA-256 verified).'
   }
 };
 
@@ -219,6 +255,27 @@ const COLUMN_NOTES: Record<string, Record<string, string>> = {
     setting_key: 'Unique config key (queueRules, slaRules, securityPolicy, migration markers)',
     value_json: 'Serialized configuration JSON object',
     updated_by: 'Admin users.id who last saved the setting'
+  },
+  user_profiles: {
+    user_id: '1:1 link to users.id',
+    license_number: 'Clinician license/NPI metadata (Doctors only)',
+    pending_email_change: 'Stores requested email pending verification; never auto-switches email'
+  },
+  user_documents: {
+    owner_user_id: 'Document owner users.id',
+    authorization_id: 'Optional link to authorizations.id',
+    storage_provider: 'GOOGLE_DRIVE or LOCAL_PRIVATE',
+    drive_file_id: 'Private Google Drive file ID (no public links created)',
+    local_storage_key: 'Random UUID filename inside private .data/uploads/documents/'
+  },
+  google_integrations: {
+    provider: 'GOOGLE_DRIVE or GOOGLE_SHEETS',
+    scope_key: 'User ID for Drive or GLOBAL for Admin Sheets tracker',
+    spreadsheet_id: 'ID of AuthFlow AI Prior Authorization Tracker spreadsheet'
+  },
+  document_audit_logs: {
+    document_id: 'Affected user_documents.id',
+    actor_user_id: 'Authenticated user performing UPLOAD/VIEW/DOWNLOAD/DELETE'
   }
 };
 
@@ -372,6 +429,36 @@ const LOGICAL_RELATIONSHIPS: Array<Omit<SchemaRelationshipInfo, 'enforcement'>> 
     cardinality: 'N:1',
     label: 'updated by admin',
     usage: 'Stores which administrator last saved queue, SLA, or security policies.'
+  },
+  {
+    id: 'rel-profile-user',
+    fromTable: 'user_profiles',
+    fromColumn: 'user_id',
+    toTable: 'users',
+    toColumn: 'id',
+    cardinality: '1:1',
+    label: 'extends profile of',
+    usage: 'Stores role-specific personal, clinical, hospital, and admin details.'
+  },
+  {
+    id: 'rel-docs-owner',
+    fromTable: 'user_documents',
+    fromColumn: 'owner_user_id',
+    toTable: 'users',
+    toColumn: 'id',
+    cardinality: 'N:1',
+    label: 'owned by user',
+    usage: 'Enforces strict ownership/RBAC checks on preview, download, and deletion.'
+  },
+  {
+    id: 'rel-docs-auth',
+    fromTable: 'user_documents',
+    fromColumn: 'authorization_id',
+    toTable: 'authorizations',
+    toColumn: 'id',
+    cardinality: 'N:1',
+    label: 'supports authorization',
+    usage: 'Associates medical PDF reports with a specific prior authorization request.'
   }
 ];
 

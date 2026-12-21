@@ -6,7 +6,15 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { createDatabase, toDbBool, type DbAdapter, type AccountStatus } from './server/db.ts';
+import {
+  createDatabase,
+  toDbBool,
+  normalizeEmail,
+  isDesignatedAdminEmail,
+  isPrimaryAdminEmail,
+  type DbAdapter,
+  type AccountStatus
+} from './server/db.ts';
 import {
   getGoogleClientId,
   isSmtpConfigured,
@@ -16,9 +24,24 @@ import {
   verifyOtpHash,
   verifyGoogleIdToken,
   sendEmailMessage,
+  verifySmtpConnection,
+  maskEmail,
   type VerifiedGoogleIdentity
 } from './server/messaging.ts';
+import {
+  buildOtpEmailTemplate,
+  buildWelcomeEmailTemplate,
+  buildAuthorizationEventEmailTemplate,
+  buildSecurityEventEmailTemplate,
+  buildAnnouncementEmailTemplate,
+  trySendEmail,
+  type AuthorizationEmailEvent,
+  type EmailSendResult
+} from './server/emailTemplates.ts';
 import { inspectDatabaseSchema } from './server/schemaInspector.ts';
+import { registerWorkspaceRoutes, tryAutoSyncSheetsIfEnabled } from './server/workspaceRoutes.ts';
+import { registerEnhancementRoutes } from './server/enhancementRoutes.ts';
+import { dispatchTrackedEmail } from './server/notificationService.ts';
 
 dotenv.config();
 
@@ -71,10 +94,13 @@ interface AuthenticatedUser {
   emailVerifiedAt?: string | null;
   googleLinked: boolean;
   mustChangePassword: boolean;
+  showWelcome: boolean;
+  welcomeShownAt?: string | null;
   tokenVersion: number;
   permissions: string[];
   createdAt: string;
   lastLoginAt?: string | null;
+  avatarUrl?: string;
 }
 
 interface AuthedRequest extends Request {
@@ -193,7 +219,7 @@ function getAllowedOrigins(): string[] {
   const raw = process.env.ALLOWED_ORIGINS || '';
   return raw
     .split(',')
-    .map(s => s.trim())
+    .map(s => s.trim().replace(/\/+$/, ''))
     .filter(Boolean);
 }
 
@@ -202,7 +228,8 @@ function verifySameOriginOrAllowlisted(req: Request): boolean {
   const host = (req.headers['x-forwarded-host'] || req.headers.host || '').toString().split(',')[0].trim();
   const allowed = getAllowedOrigins();
   if (!origin) return true;
-  if (allowed.includes(origin)) return true;
+  const normalizedOrigin = origin.trim().replace(/\/+$/, '');
+  if (allowed.includes(normalizedOrigin)) return true;
   try {
     const parsed = new URL(origin);
     if (host && parsed.host === host) return true;
@@ -261,6 +288,10 @@ function setCooldown(key: string, durationMs = RESEND_COOLDOWN_MS): void {
   cooldownWindows.set(key, Date.now() + durationMs);
 }
 
+function clearCooldown(key: string): void {
+  cooldownWindows.delete(key);
+}
+
 async function hydrateUser(db: DbAdapter, row: Record<string, any>): Promise<AuthenticatedUser> {
   const permissions = await resolveUserPermissions(db, row.id, row.role);
   return {
@@ -281,10 +312,13 @@ async function hydrateUser(db: DbAdapter, row: Record<string, any>): Promise<Aut
     emailVerifiedAt: row.email_verified_at || null,
     googleLinked: Boolean(row.google_subject_id),
     mustChangePassword: Boolean(row.must_change_password),
+    showWelcome: !row.welcome_shown_at,
+    welcomeShownAt: row.welcome_shown_at || null,
     tokenVersion: Number(row.token_version || 1),
     permissions,
     createdAt: row.created_at,
-    lastLoginAt: row.last_login_at
+    lastLoginAt: row.last_login_at,
+    avatarUrl: row.avatar_url || undefined
   };
 }
 
@@ -370,16 +404,71 @@ async function getFrontendBaseUrl(req: Request): Promise<string> {
   return `${proto}://${host}`;
 }
 
+async function createNotificationRecord(
+  db: DbAdapter,
+  params: {
+    targetRole: string;
+    targetUserId?: string | null;
+    title: string;
+    message: string;
+    type: 'STATUS_UPDATE' | 'ACTION_REQUIRED' | 'SLA_WARNING' | 'SYSTEM_ALERT';
+    category: string;
+    referencePaNumber?: string | null;
+    dedupeKey?: string | null;
+  }
+): Promise<boolean> {
+  const id = crypto.randomUUID();
+  const now = new Date().toISOString();
+  if (params.dedupeKey) {
+    const existing = await db.queryOne<{ id: string }>(
+      'SELECT id FROM notifications WHERE dedupe_key = ?',
+      [params.dedupeKey]
+    );
+    if (existing) return false;
+  }
+  try {
+    await db.execute(
+      `INSERT INTO notifications (
+        id, target_role, target_user_id, title, message, type, category, reference_pa_number, dedupe_key, is_read, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        params.targetRole,
+        params.targetUserId || null,
+        params.title.slice(0, 160),
+        params.message.slice(0, 1000),
+        params.type,
+        params.category,
+        params.referencePaNumber || null,
+        params.dedupeKey || null,
+        toDbBool(db, false),
+        now
+      ]
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function createApp(options?: {
   db?: DbAdapter;
   skipVite?: boolean;
   verifyGoogleToken?: (idToken: string) => Promise<VerifiedGoogleIdentity>;
+  sendEmail?: (params: { to: string; subject: string; text: string; html: string }) => Promise<EmailSendResult>;
 }) {
   const db = options?.db ?? (await createDatabase());
   const verifyIdTokenFn = options?.verifyGoogleToken ?? verifyGoogleIdToken;
+  const deliverEmail = options?.sendEmail ?? trySendEmail;
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '1mb' }));
+  const defaultJsonParser = express.json({ limit: '1mb' });
+  app.use((req, res, next) => {
+    if (req.path === '/api/documents' || req.path === '/api/profile/avatar') {
+      return next();
+    }
+    return defaultJsonParser(req, res, next);
+  });
 
   // CORS handling
   app.use('/api', (req, res, next) => {
@@ -389,7 +478,7 @@ export async function createApp(options?: {
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Requested-With');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Requested-With, X-Google-Access-Token');
     }
     if (req.method === 'OPTIONS') {
       return res.status(204).end();
@@ -426,6 +515,22 @@ export async function createApp(options?: {
     }
   };
 
+  const optionalAuthenticate = async (req: AuthedRequest, _res: Response, next: NextFunction) => {
+    const authHeader = req.headers.authorization;
+    const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+    if (!token) return next();
+    try {
+      const payload = jwt.verify(token, JWT_SECRET) as { sub: string; tv: number };
+      const row = await db.queryOne('SELECT * FROM users WHERE id = ? AND deleted_at IS NULL', [payload.sub]);
+      if (row && row.status === 'ACTIVE' && row.is_active && Number(row.token_version) === Number(payload.tv)) {
+        req.authUser = await hydrateUser(db, row);
+      }
+    } catch {
+      // Proceed as anonymous visitor on invalid optional token
+    }
+    return next();
+  };
+
   const requireRole = (...roles: string[]) => {
     return (req: AuthedRequest, res: Response, next: NextFunction) => {
       if (!req.authUser) {
@@ -448,7 +553,8 @@ export async function createApp(options?: {
   app.get('/api/auth/config', (_req, res) => {
     return res.json({
       googleClientId: getGoogleClientId(),
-      smtpConfigured: isSmtpConfigured()
+      smtpConfigured: isSmtpConfigured(),
+      oauthCodeFlowEnabled: false
     });
   });
 
@@ -702,11 +808,26 @@ export async function createApp(options?: {
         );
       }
 
+      await createNotificationRecord(db, {
+        targetRole: 'PATIENT',
+        targetUserId: userId,
+        title: `Welcome to AuthFlow AI, ${resolvedFirst}!`,
+        message: 'Your Patient account is ready. Verify your email address to unlock Email OTP sign-in and real-time prior authorization updates.',
+        type: 'SYSTEM_ALERT',
+        category: 'WELCOME',
+        dedupeKey: `welcome:${userId}`
+      });
+
       let emailDispatched = false;
       try {
         emailDispatched = await issueEmailVerificationForUser(req, userId, normalizedEmail, resolvedFirst);
       } catch (mailErr) {
-        console.warn('Email verification dispatch failed during registration');
+        const e = mailErr as Record<string, any> | null;
+        console.warn('[AuthFlow Registration] Verification email dispatch failed', {
+          to: maskEmail(normalizedEmail),
+          code: typeof e?.code === 'string' ? e.code : 'SMTP_SEND_FAILED',
+          message: typeof e?.message === 'string' ? e.message : 'Unknown email error'
+        });
       }
 
       await writeAuditLog(db, {
@@ -752,12 +873,45 @@ export async function createApp(options?: {
         return res.status(403).json({ error: 'Forbidden', message: 'This account is not eligible for email verification.' });
       }
 
+      const wasUnverified = !user.email_verified;
       const now = new Date().toISOString();
       await db.execute('UPDATE email_verification_tokens SET used_at = ? WHERE id = ?', [now, tokenRow.id]);
       await db.execute(
         'UPDATE users SET email_verified = ?, email_verified_at = COALESCE(email_verified_at, ?), updated_at = ? WHERE id = ?',
         [toDbBool(db, true), now, now, user.id]
       );
+
+      let welcomeEmailSent = false;
+      if (wasUnverified) {
+        await createNotificationRecord(db, {
+          targetRole: user.role,
+          targetUserId: user.id,
+          title: `Welcome to AuthFlow AI, ${user.first_name}!`,
+          message: 'Your email is verified and your account is ready. Track prior authorizations and sign in anytime with password, Google, or Email OTP.',
+          type: 'SYSTEM_ALERT',
+          category: 'WELCOME',
+          dedupeKey: `welcome:${user.id}`
+        });
+        const baseUrl = await getFrontendBaseUrl(req);
+        const tpl = buildWelcomeEmailTemplate({
+          name: `${user.first_name} ${user.last_name}`.trim(),
+          role: user.role,
+          appBaseUrl: baseUrl
+        });
+        const mailResult = await dispatchTrackedEmail(db, deliverEmail, {
+          dedupeKey: `welcome:${user.id}`,
+          userId: user.id,
+          recipientEmail: user.email,
+          recipientName: `${user.first_name} ${user.last_name}`.trim(),
+          eventType: 'WELCOME',
+          subject: tpl.subject,
+          text: tpl.text,
+          html: tpl.html,
+          referenceEntityType: 'USER',
+          referenceEntityId: user.id
+        });
+        welcomeEmailSent = mailResult.sent;
+      }
 
       await writeAuditLog(db, {
         userId: user.id,
@@ -773,6 +927,7 @@ export async function createApp(options?: {
 
       return res.status(200).json({
         success: true,
+        welcomeEmailSent,
         message: 'Email address verified successfully. You can now sign in.'
       });
     } catch {
@@ -853,9 +1008,18 @@ export async function createApp(options?: {
         });
       }
 
+      const verifiedEmail = normalizeEmail(identity.email);
+      if (!verifiedEmail || !identity.emailVerified) {
+        return res.status(401).json({
+          error: 'Unauthorized',
+          message: 'A verified Google email address is required to sign in.'
+        });
+      }
+      const isDesignatedAdmin = isDesignatedAdminEmail(verifiedEmail);
+
       const existing = await db.queryOne(
-        'SELECT * FROM users WHERE google_subject_id = ? OR LOWER(email) = ? ORDER BY deleted_at IS NULL DESC LIMIT 1',
-        [identity.sub, identity.email]
+        'SELECT * FROM users WHERE google_subject_id = ? OR LOWER(TRIM(email)) = ? ORDER BY deleted_at IS NULL DESC LIMIT 1',
+        [identity.sub, verifiedEmail]
       );
 
       if (existing) {
@@ -869,7 +1033,7 @@ export async function createApp(options?: {
         if (existing.google_subject_id && existing.google_subject_id !== identity.sub) {
           return res.status(401).json({
             error: 'Unauthorized',
-            message: 'Google account identity does not match the linked account.'
+            message: 'This Google account does not match the account linked to this email address.'
           });
         }
 
@@ -900,16 +1064,50 @@ export async function createApp(options?: {
         }
 
         const now = new Date().toISOString();
-        await db.execute(
-          `UPDATE users
-           SET google_subject_id = COALESCE(google_subject_id, ?),
-               email_verified = ?,
-               email_verified_at = COALESCE(email_verified_at, ?),
-               last_login_at = ?,
-               updated_at = ?
-           WHERE id = ?`,
-          [identity.sub, toDbBool(db, true), now, now, now, existing.id]
-        );
+        const shouldPromoteToAdmin = isDesignatedAdmin && existing.role !== 'ADMIN';
+        if (shouldPromoteToAdmin) {
+          await db.execute(
+            `UPDATE users
+             SET role = 'ADMIN',
+                 token_version = token_version + 1,
+                 google_subject_id = COALESCE(google_subject_id, ?),
+                 email_verified = ?,
+                 email_verified_at = COALESCE(email_verified_at, ?),
+                 last_login_at = ?,
+                 updated_at = ?
+             WHERE id = ?`,
+            [identity.sub, toDbBool(db, true), now, now, now, existing.id]
+          );
+          const adminRoleRow = await db.queryOne<{ id: string }>("SELECT id FROM roles WHERE role_name = 'ADMIN'");
+          if (adminRoleRow) {
+            await db.execute(
+              'INSERT INTO user_roles (user_id, role_id, assigned_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING',
+              [existing.id, adminRoleRow.id, now]
+            );
+          }
+          await writeAuditLog(db, {
+            userId: existing.id,
+            actorName: `${existing.first_name} ${existing.last_name}`,
+            actorRole: 'ADMIN',
+            targetUserId: existing.id,
+            action: 'DESIGNATED_ADMIN_PROMOTED',
+            entityType: 'USER',
+            entityId: existing.id,
+            details: `Designated administrator role enforced after verified Google OAuth sign-in (previous role: ${existing.role})`,
+            ipAddress: getClientIp(req)
+          });
+        } else {
+          await db.execute(
+            `UPDATE users
+             SET google_subject_id = COALESCE(google_subject_id, ?),
+                 email_verified = ?,
+                 email_verified_at = COALESCE(email_verified_at, ?),
+                 last_login_at = ?,
+                 updated_at = ?
+             WHERE id = ?`,
+            [identity.sub, toDbBool(db, true), now, now, now, existing.id]
+          );
+        }
 
         const updatedRow = await db.queryOne('SELECT * FROM users WHERE id = ?', [existing.id]);
         const user = await hydrateUser(db, updatedRow!);
@@ -945,7 +1143,8 @@ export async function createApp(options?: {
         });
       }
 
-      // New Google user: strictly assign default PATIENT role (never trust frontend-supplied role)
+      // New Google user: strictly assign ADMIN only for designated verified emails, otherwise PATIENT
+      // Never trust any role supplied by the frontend request body.
       if (mode === 'register' && termsAccepted !== true) {
         return res.status(400).json({
           error: 'Bad Request',
@@ -971,23 +1170,27 @@ export async function createApp(options?: {
         }
       }
 
+      const assignedRole = isDesignatedAdmin ? 'ADMIN' : 'PATIENT';
       const now = new Date().toISOString();
       const userId = crypto.randomUUID();
-      const mrn = `MRN-${crypto.randomInt(10000, 99999)}`;
-      const username = `pat_${identity.givenName.toLowerCase().replace(/[^a-z0-9]/g, '') || 'user'}_${userId.slice(0, 6)}`;
+      const mrn = isDesignatedAdmin ? null : `MRN-${crypto.randomInt(10000, 99999)}`;
+      const usernamePrefix = isDesignatedAdmin ? 'admin' : 'pat';
+      const username = `${usernamePrefix}_${identity.givenName.toLowerCase().replace(/[^a-z0-9]/g, '') || 'user'}_${userId.slice(0, 6)}`;
 
       await db.execute(
         `INSERT INTO users (
           id, username, email, password_hash, first_name, last_name, role, status,
-          phone_number, mrn, email_verified, email_verified_at, phone_verified, phone_verified_at,
+          organization, phone_number, mrn, email_verified, email_verified_at, phone_verified, phone_verified_at,
           google_subject_id, must_change_password, token_version, is_active, terms_accepted_at, last_login_at, created_at, updated_at
-        ) VALUES (?, ?, ?, NULL, ?, ?, 'PATIENT', 'ACTIVE', ?, ?, ?, ?, ?, NULL, ?, 0, 1, 1, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, NULL, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, ?, NULL, ?, 0, 1, 1, ?, ?, ?, ?)`,
         [
           userId,
           username,
-          identity.email,
+          verifiedEmail,
           identity.givenName,
           identity.familyName,
+          assignedRole,
+          isDesignatedAdmin ? 'AuthFlow Governance' : null,
           normalizedPhone,
           mrn,
           toDbBool(db, true),
@@ -1001,11 +1204,11 @@ export async function createApp(options?: {
         ]
       );
 
-      const patientRole = await db.queryOne<{ id: string }>("SELECT id FROM roles WHERE role_name = 'PATIENT'");
-      if (patientRole) {
+      const roleRow = await db.queryOne<{ id: string }>('SELECT id FROM roles WHERE role_name = ?', [assignedRole]);
+      if (roleRow) {
         await db.execute(
           'INSERT INTO user_roles (user_id, role_id, assigned_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING',
-          [userId, patientRole.id, now]
+          [userId, roleRow.id, now]
         );
       }
 
@@ -1015,15 +1218,46 @@ export async function createApp(options?: {
       const rawRefresh = await createRefreshToken(db, user.id, req);
       setRefreshCookie(req, res, rawRefresh);
 
+      await createNotificationRecord(db, {
+        targetRole: assignedRole,
+        targetUserId: user.id,
+        title: `Welcome to AuthFlow AI, ${user.firstName}!`,
+        message: 'Your account is verified and active. Track prior authorizations, receive real-time workflow updates, and sign in with Google or Email OTP.',
+        type: 'SYSTEM_ALERT',
+        category: 'WELCOME',
+        dedupeKey: `welcome:${user.id}`
+      });
+
+      const baseUrl = await getFrontendBaseUrl(req);
+      const welcomeTpl = buildWelcomeEmailTemplate({
+        name: `${user.firstName} ${user.lastName}`.trim(),
+        role: assignedRole,
+        appBaseUrl: baseUrl
+      });
+      const welcomeMail = await dispatchTrackedEmail(db, deliverEmail, {
+        dedupeKey: `welcome:${user.id}`,
+        userId: user.id,
+        recipientEmail: verifiedEmail,
+        recipientName: `${user.firstName} ${user.lastName}`.trim(),
+        eventType: 'WELCOME',
+        subject: welcomeTpl.subject,
+        text: welcomeTpl.text,
+        html: welcomeTpl.html,
+        referenceEntityType: 'USER',
+        referenceEntityId: user.id
+      });
+
       await writeAuditLog(db, {
         userId: user.id,
         actorName: `${user.firstName} ${user.lastName}`,
-        actorRole: 'PATIENT',
+        actorRole: assignedRole,
         targetUserId: user.id,
-        action: 'PATIENT_GOOGLE_REGISTERED',
+        action: isDesignatedAdmin ? 'DESIGNATED_ADMIN_GOOGLE_REGISTERED' : 'PATIENT_GOOGLE_REGISTERED',
         entityType: 'USER',
         entityId: user.id,
-        details: 'Patient self-registered via Google OAuth 2.0',
+        details: isDesignatedAdmin
+          ? 'Designated administrator account created via verified Google OAuth 2.0'
+          : 'Patient self-registered via Google OAuth 2.0',
         ipAddress: getClientIp(req)
       });
 
@@ -1032,27 +1266,40 @@ export async function createApp(options?: {
         token: accessToken,
         user,
         role: user.role,
+        isNewUser: true,
+        welcomeEmailSent: welcomeMail.sent,
         mustChangePassword: false,
-        redirectUrl: ROLE_ROUTES.PATIENT,
-        message: 'Patient account created with Google Sign-In.'
+        redirectUrl: ROLE_ROUTES[user.role] || '/access-denied',
+        message: isDesignatedAdmin
+          ? 'Administrator account verified with Google Sign-In.'
+          : 'Patient account created with Google Sign-In.'
       });
     } catch {
-      return res.status(500).json({ error: 'Internal Server Error', message: 'Google authentication failed.' });
+      return res.status(500).json({ error: 'Internal Server Error', message: 'Google authentication failed. Please try again.' });
     }
   });
 
   app.post('/api/auth/otp/send', rateLimit(12, 60_000), async (req, res) => {
     try {
       const channel = String(req.body?.channel || 'EMAIL').trim().toUpperCase();
-      const identifier = String(req.body?.identifier || '').trim().toLowerCase();
+      const identifier = normalizeEmail(String(req.body?.identifier || ''));
+      const maskedRecipient = identifier ? maskEmail(identifier) : '[empty]';
+
+      console.info('[AuthFlow OTP] Request received', {
+        channel,
+        recipient: maskedRecipient,
+        ip: getClientIp(req)
+      });
 
       if (channel !== 'EMAIL') {
         return res.status(400).json({ error: 'Bad Request', message: 'Only Email OTP authentication is supported.' });
       }
 
-      if (!isSmtpConfigured()) {
+      if (!isSmtpConfigured() && !options?.sendEmail) {
+        console.warn('[AuthFlow OTP] SMTP not configured; rejecting OTP send', { recipient: maskedRecipient });
         return res.status(503).json({
           error: 'Service Unavailable',
+          code: 'SMTP_NOT_CONFIGURED',
           message: 'Email OTP delivery (SMTP) is not configured on the server.'
         });
       }
@@ -1060,6 +1307,7 @@ export async function createApp(options?: {
       if (!identifier || !isValidEmail(identifier)) {
         return res.status(400).json({
           error: 'Bad Request',
+          code: 'INVALID_EMAIL',
           message: 'Please enter a valid email address.'
         });
       }
@@ -1067,52 +1315,124 @@ export async function createApp(options?: {
       const cooldownKey = `otp-send:EMAIL:${identifier}`;
       const remaining = checkCooldownRemainingSec(cooldownKey);
       if (remaining > 0) {
+        console.info('[AuthFlow OTP] Rate limited by resend cooldown', {
+          recipient: maskedRecipient,
+          retryAfterSeconds: remaining
+        });
         return res.status(429).json({
           error: 'Too Many Requests',
+          code: 'OTP_COOLDOWN_ACTIVE',
           retryAfterSeconds: remaining,
           message: `Please wait ${remaining} seconds before requesting a new verification code.`
         });
       }
-      setCooldown(cooldownKey, RESEND_COOLDOWN_MS);
 
-      const user = await db.queryOne('SELECT * FROM users WHERE LOWER(email) = ? AND deleted_at IS NULL', [identifier]);
+      // Universal OTP lookup: eligible for ALL active, email-verified registered users regardless of role
+      const user = await db.queryOne('SELECT * FROM users WHERE LOWER(TRIM(email)) = ? AND deleted_at IS NULL', [identifier]);
 
-      const eligible =
-        Boolean(user) &&
-        user!.status === 'ACTIVE' &&
-        Boolean(user!.is_active) &&
-        Boolean(user!.email_verified);
-
-      if (!eligible) {
-        if (user) {
-          await writeAuditLog(db, {
-            targetUserId: user.id,
-            action: 'OTP_LOGIN_BLOCKED',
-            entityType: 'USER',
-            entityId: user.id,
-            details: 'Blocked EMAIL OTP send due to account status or unverified email',
-            ipAddress: getClientIp(req)
-          });
-        }
-        return res.status(200).json({
-          success: true,
-          resendCooldownSeconds: 60,
-          message: 'If an eligible verified account matches this email, a 6-digit verification code has been sent.'
+      if (!user) {
+        console.info('[AuthFlow OTP] User lookup result: NOT_FOUND', { recipient: maskedRecipient });
+        return res.status(404).json({
+          success: false,
+          error: 'Not Found',
+          code: 'USER_NOT_FOUND',
+          message: 'No registered account was found for this email address. Please create an account first.'
         });
       }
 
+      console.info('[AuthFlow OTP] User lookup result: FOUND', {
+        recipient: maskedRecipient,
+        userId: user.id,
+        role: user.role,
+        status: user.status,
+        isActive: Boolean(user.is_active),
+        emailVerified: Boolean(user.email_verified)
+      });
+
+      if (user.status === 'SUSPENDED') {
+        await writeAuditLog(db, {
+          targetUserId: user.id,
+          action: 'OTP_LOGIN_BLOCKED',
+          entityType: 'USER',
+          entityId: user.id,
+          details: 'Blocked EMAIL OTP send (account suspended)',
+          ipAddress: getClientIp(req)
+        });
+        return res.status(403).json({
+          success: false,
+          error: 'Forbidden',
+          code: 'ACCOUNT_SUSPENDED',
+          message: 'This account is suspended and not eligible for OTP login. Please contact an administrator.'
+        });
+      }
+
+      if (user.status === 'PENDING') {
+        await writeAuditLog(db, {
+          targetUserId: user.id,
+          action: 'OTP_LOGIN_BLOCKED',
+          entityType: 'USER',
+          entityId: user.id,
+          details: 'Blocked EMAIL OTP send (account setup pending)',
+          ipAddress: getClientIp(req)
+        });
+        return res.status(403).json({
+          success: false,
+          error: 'Forbidden',
+          code: 'ACCOUNT_PENDING',
+          message: 'This account setup is not complete yet. Please accept your invitation link before using OTP login.'
+        });
+      }
+
+      if (user.status !== 'ACTIVE' || !Boolean(user.is_active)) {
+        await writeAuditLog(db, {
+          targetUserId: user.id,
+          action: 'OTP_LOGIN_BLOCKED',
+          entityType: 'USER',
+          entityId: user.id,
+          details: `Blocked EMAIL OTP send (status=${user.status}, is_active=${Boolean(user.is_active)})`,
+          ipAddress: getClientIp(req)
+        });
+        return res.status(403).json({
+          success: false,
+          error: 'Forbidden',
+          code: 'ACCOUNT_INACTIVE',
+          message: 'This account is inactive and not eligible for OTP login. Please contact an administrator.'
+        });
+      }
+
+      if (!Boolean(user.email_verified)) {
+        await writeAuditLog(db, {
+          targetUserId: user.id,
+          action: 'OTP_LOGIN_BLOCKED',
+          entityType: 'USER',
+          entityId: user.id,
+          details: 'Blocked EMAIL OTP send (email_verified=false)',
+          ipAddress: getClientIp(req)
+        });
+        return res.status(403).json({
+          success: false,
+          error: 'Forbidden',
+          code: 'EMAIL_NOT_VERIFIED',
+          message: 'Your email address is not verified yet. Please verify your email using the verification link before requesting an OTP.'
+        });
+      }
+
+      // Reserve resend cooldown only for eligible accounts actually attempting delivery
+      setCooldown(cooldownKey, RESEND_COOLDOWN_MS);
+
+      const recipientEmail = normalizeEmail(user.email);
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
       await db.execute(
         `UPDATE otp_challenges
          SET invalidated_at = ?
          WHERE user_id = ? AND channel = 'EMAIL' AND purpose = 'LOGIN' AND used_at IS NULL AND invalidated_at IS NULL`,
-        [nowIso, user!.id]
+        [nowIso, user.id]
       );
 
       const challengeId = crypto.randomUUID();
       const otpCode = generateSixDigitOtp();
-      const codeHash = hashOtpCode(OTP_HMAC_SECRET, challengeId, 'EMAIL', identifier, otpCode);
+      const codeHash = hashOtpCode(OTP_HMAC_SECRET, challengeId, 'EMAIL', recipientEmail, otpCode);
       const expiresAt = new Date(nowMs + OTP_TTL_MS).toISOString();
       const resendAt = new Date(nowMs + RESEND_COOLDOWN_MS).toISOString();
 
@@ -1120,32 +1440,76 @@ export async function createApp(options?: {
         `INSERT INTO otp_challenges (
           id, user_id, channel, purpose, target, code_hash, expires_at, attempts, max_attempts, resend_available_at, ip_address, created_at
         ) VALUES (?, ?, 'EMAIL', 'LOGIN', ?, ?, ?, 0, ?, ?, ?, ?)`,
-        [challengeId, user!.id, identifier, codeHash, expiresAt, OTP_MAX_ATTEMPTS, resendAt, getClientIp(req), nowIso]
+        [challengeId, user.id, recipientEmail, codeHash, expiresAt, OTP_MAX_ATTEMPTS, resendAt, getClientIp(req), nowIso]
       );
 
-      try {
-        await sendEmailMessage({
-          to: identifier,
-          subject: 'Your AuthFlow AI sign-in code',
-          text: `Your AuthFlow AI 6-digit verification code is: ${otpCode}\n\nThis code expires in 5 minutes and is single-use. Never share this code with anyone.`,
-          html: `<p>Your <strong>AuthFlow AI</strong> sign-in verification code is:</p><p style="font-size:24px;font-weight:700;letter-spacing:4px;font-family:monospace;">${otpCode}</p><p>This code expires in 5 minutes and can only be used once.</p>`
-        });
-      } catch {
+      console.info('[AuthFlow OTP] OTP generated and stored', {
+        challengeId,
+        userId: user.id,
+        role: user.role,
+        recipient: maskedRecipient,
+        expiresAt
+      });
+
+      const otpTpl = buildOtpEmailTemplate({
+        code: otpCode,
+        recipientName: user.first_name
+      });
+      const mailResult = await deliverEmail({
+        to: recipientEmail,
+        subject: otpTpl.subject,
+        text: otpTpl.text,
+        html: otpTpl.html
+      });
+
+      if (!mailResult.sent) {
         await db.execute('UPDATE otp_challenges SET invalidated_at = ? WHERE id = ?', [new Date().toISOString(), challengeId]);
+        clearCooldown(cooldownKey);
+        console.error('[AuthFlow OTP] Email delivery failed', {
+          challengeId,
+          userId: user.id,
+          role: user.role,
+          recipient: maskedRecipient,
+          smtpCode: mailResult.code || 'SMTP_SEND_FAILED',
+          responseCode: mailResult.responseCode,
+          command: mailResult.command,
+          message: mailResult.error || 'SMTP delivery failed'
+        });
+        await writeAuditLog(db, {
+          userId: user.id,
+          actorName: `${user.first_name} ${user.last_name}`,
+          actorRole: user.role,
+          targetUserId: user.id,
+          action: 'OTP_LOGIN_DELIVERY_FAILED',
+          entityType: 'USER',
+          entityId: user.id,
+          details: `EMAIL OTP delivery failed (code=${mailResult.code || 'SMTP_SEND_FAILED'})`,
+          ipAddress: getClientIp(req)
+        });
         return res.status(502).json({
+          success: false,
           error: 'Bad Gateway',
-          message: 'Unable to deliver verification code via email.'
+          code: 'SMTP_DELIVERY_FAILED',
+          message: 'Unable to deliver your verification code via email right now. Please try again in a moment.'
         });
       }
 
+      console.info('[AuthFlow OTP] Email delivery succeeded', {
+        challengeId,
+        userId: user.id,
+        role: user.role,
+        recipient: maskedRecipient,
+        messageId: mailResult.messageId || undefined
+      });
+
       await writeAuditLog(db, {
-        userId: user!.id,
-        actorName: `${user!.first_name} ${user!.last_name}`,
-        actorRole: user!.role,
-        targetUserId: user!.id,
+        userId: user.id,
+        actorName: `${user.first_name} ${user.last_name}`,
+        actorRole: user.role,
+        targetUserId: user.id,
         action: 'OTP_LOGIN_SENT',
         entityType: 'USER',
-        entityId: user!.id,
+        entityId: user.id,
         details: 'Issued 6-digit EMAIL OTP challenge',
         ipAddress: getClientIp(req)
       });
@@ -1153,10 +1517,19 @@ export async function createApp(options?: {
       return res.status(200).json({
         success: true,
         resendCooldownSeconds: 60,
-        message: 'If an eligible verified account matches this email, a 6-digit verification code has been sent.'
+        message: 'A 6-digit verification code has been sent to your email address.'
       });
-    } catch {
-      return res.status(500).json({ error: 'Internal Server Error', message: 'Unable to send OTP verification code.' });
+    } catch (err) {
+      const e = err as Record<string, any> | null;
+      console.error('[AuthFlow OTP] Unexpected error during OTP send', {
+        code: typeof e?.code === 'string' ? e.code : 'INTERNAL_ERROR',
+        message: typeof e?.message === 'string' ? e.message : 'Unexpected failure'
+      });
+      return res.status(500).json({
+        success: false,
+        error: 'Internal Server Error',
+        message: 'Unable to send OTP verification code.'
+      });
     }
   });
 
@@ -1178,7 +1551,7 @@ export async function createApp(options?: {
 
       const challenge = await db.queryOne(
         `SELECT * FROM otp_challenges
-         WHERE channel = 'EMAIL' AND purpose = 'LOGIN' AND target = ?
+         WHERE channel = 'EMAIL' AND purpose = 'LOGIN' AND LOWER(TRIM(target)) = ?
            AND used_at IS NULL AND invalidated_at IS NULL
          ORDER BY created_at DESC LIMIT 1`,
         [identifier]
@@ -1643,6 +2016,23 @@ export async function createApp(options?: {
       const rawRefresh = await createRefreshToken(db, updatedUser.id, req);
       setRefreshCookie(req, res, rawRefresh);
 
+      await createNotificationRecord(db, {
+        targetRole: updatedUser.role,
+        targetUserId: updatedUser.id,
+        title: 'Password Updated',
+        message: 'Your AuthFlow AI password was changed and prior active sessions were signed out.',
+        type: 'SYSTEM_ALERT',
+        category: 'SECURITY'
+      });
+      const baseUrl = await getFrontendBaseUrl(req);
+      const secTpl = buildSecurityEventEmailTemplate({
+        recipientName: updatedUser.firstName,
+        eventTitle: 'Your Password Was Changed',
+        summary: 'Your AuthFlow AI account password was updated and all previous sessions were signed out for security.',
+        appBaseUrl: baseUrl
+      });
+      await deliverEmail({ to: updatedUser.email, ...secTpl });
+
       await writeAuditLog(db, {
         userId: updatedUser.id,
         actorName: `${updatedUser.firstName} ${updatedUser.lastName}`,
@@ -1933,6 +2323,13 @@ export async function createApp(options?: {
       return res.status(400).json({ error: 'Bad Request', message: `Invalid role: ${nextRole}` });
     }
 
+    if (isPrimaryAdminEmail(target.email) && roleRow.role_name !== 'ADMIN') {
+      return res.status(409).json({
+        error: 'Conflict',
+        message: 'The primary administrator account cannot be demoted.'
+      });
+    }
+
     if (target.role === 'ADMIN' && roleRow.role_name !== 'ADMIN' && target.status === 'ACTIVE') {
       const activeAdmins = await db.queryOne<{ cnt: number }>(
         "SELECT COUNT(*) AS cnt FROM users WHERE role = 'ADMIN' AND status = 'ACTIVE' AND deleted_at IS NULL"
@@ -1947,6 +2344,23 @@ export async function createApp(options?: {
     await db.execute('DELETE FROM user_roles WHERE user_id = ?', [target.id]);
     await db.execute('INSERT INTO user_roles (user_id, role_id, assigned_by, assigned_at) VALUES (?, ?, ?, ?)', [target.id, roleRow.id, actor.id, now]);
     await revokeAllUserRefreshTokens(db, target.id);
+
+    await createNotificationRecord(db, {
+      targetRole: roleRow.role_name,
+      targetUserId: target.id,
+      title: 'Account Role Updated',
+      message: `Your account role was updated from ${target.role} to ${roleRow.role_name} by an administrator.`,
+      type: 'SYSTEM_ALERT',
+      category: 'SECURITY'
+    });
+    const baseUrlRole = await getFrontendBaseUrl(req);
+    const roleEmailTpl = buildSecurityEventEmailTemplate({
+      recipientName: target.first_name,
+      eventTitle: 'Your Account Role Was Updated',
+      summary: `An administrator updated your AuthFlow AI role from ${target.role} to ${roleRow.role_name}. Please sign in again to refresh your permissions.`,
+      appBaseUrl: baseUrlRole
+    });
+    await deliverEmail({ to: target.email, ...roleEmailTpl });
 
     await writeAuditLog(db, {
       userId: actor.id,
@@ -1982,6 +2396,13 @@ export async function createApp(options?: {
       return res.status(404).json({ error: 'Not Found', message: 'User not found.' });
     }
 
+    if (isPrimaryAdminEmail(target.email) && nextStatus !== 'ACTIVE') {
+      return res.status(409).json({
+        error: 'Conflict',
+        message: 'The primary administrator account cannot be suspended or deactivated.'
+      });
+    }
+
     if (target.role === 'ADMIN' && target.status === 'ACTIVE' && nextStatus !== 'ACTIVE') {
       const activeAdmins = await db.queryOne<{ cnt: number }>(
         "SELECT COUNT(*) AS cnt FROM users WHERE role = 'ADMIN' AND status = 'ACTIVE' AND deleted_at IS NULL"
@@ -2001,6 +2422,23 @@ export async function createApp(options?: {
     if (bumpVersion) {
       await revokeAllUserRefreshTokens(db, target.id);
     }
+
+    await createNotificationRecord(db, {
+      targetRole: target.role,
+      targetUserId: target.id,
+      title: 'Account Status Updated',
+      message: `Your account status changed from ${target.status} to ${nextStatus}.${reason ? ` Reason: ${reason}` : ''}`,
+      type: 'SYSTEM_ALERT',
+      category: 'SECURITY'
+    });
+    const baseUrlStatus = await getFrontendBaseUrl(req);
+    const statusEmailTpl = buildSecurityEventEmailTemplate({
+      recipientName: target.first_name,
+      eventTitle: 'Your Account Status Was Updated',
+      summary: `Your AuthFlow AI account status changed from ${target.status} to ${nextStatus}.${reason ? ` Reason: ${reason}` : ''}`,
+      appBaseUrl: baseUrlStatus
+    });
+    await deliverEmail({ to: target.email, ...statusEmailTpl });
 
     await writeAuditLog(db, {
       userId: actor.id,
@@ -2072,6 +2510,13 @@ export async function createApp(options?: {
     const target = await db.queryOne('SELECT * FROM users WHERE id = ? AND deleted_at IS NULL', [targetId]);
     if (!target) {
       return res.status(404).json({ error: 'Not Found', message: 'User not found.' });
+    }
+
+    if (isPrimaryAdminEmail(target.email)) {
+      return res.status(409).json({
+        error: 'Conflict',
+        message: 'The primary administrator account cannot be deactivated or deleted.'
+      });
     }
 
     if (target.role === 'ADMIN' && target.status === 'ACTIVE') {
@@ -2305,6 +2750,226 @@ export async function createApp(options?: {
   });
 
   // ============================================================
+  // RECIPIENT-SCOPED NOTIFICATIONS & ANNOUNCEMENTS
+  // ============================================================
+
+  app.get('/api/notifications', authenticateToken, async (req: AuthedRequest, res) => {
+    try {
+      const user = req.authUser!;
+      const rows = await db.queryAll<{
+        id: string;
+        target_role: string;
+        target_user_id: string | null;
+        title: string;
+        message: string;
+        type: string;
+        category: string | null;
+        reference_pa_number: string | null;
+        is_read: number | boolean;
+        read_at: string | null;
+        created_at: string;
+      }>(
+        `SELECT * FROM notifications
+         WHERE target_user_id = ?
+            OR (target_user_id IS NULL AND (target_role = ? OR target_role = 'ALL'))
+         ORDER BY created_at DESC
+         LIMIT 100`,
+        [user.id, user.role]
+      );
+
+      const readRows = await db.queryAll<{ notification_id: string; read_at: string }>(
+        'SELECT notification_id, read_at FROM notification_reads WHERE user_id = ?',
+        [user.id]
+      );
+      const broadcastReadMap = new Map(readRows.map(r => [r.notification_id, r.read_at]));
+
+      const items = rows.map(r => {
+        const isPersonal = Boolean(r.target_user_id);
+        const isRead = isPersonal ? Boolean(r.is_read) : broadcastReadMap.has(r.id);
+        const readAt = isPersonal ? r.read_at : broadcastReadMap.get(r.id) || null;
+        return {
+          id: r.id,
+          userId: r.target_user_id || undefined,
+          targetRole: r.target_role,
+          title: r.title,
+          message: r.message,
+          type: r.type,
+          category: r.category || 'SYSTEM',
+          referencePaNumber: r.reference_pa_number || undefined,
+          isRead,
+          readAt,
+          createdAt: r.created_at
+        };
+      });
+
+      const unreadCount = items.filter(i => !i.isRead).length;
+      return res.json({ items, unreadCount });
+    } catch {
+      return res.status(500).json({ error: 'Internal Server Error', message: 'Unable to load notifications.' });
+    }
+  });
+
+  app.patch('/api/notifications/:id/read', authenticateToken, async (req: AuthedRequest, res) => {
+    try {
+      const user = req.authUser!;
+      const notifId = String(req.params.id || '').trim();
+      const notif = await db.queryOne<{
+        id: string;
+        target_role: string;
+        target_user_id: string | null;
+      }>('SELECT id, target_role, target_user_id FROM notifications WHERE id = ?', [notifId]);
+
+      if (!notif) {
+        return res.status(404).json({ error: 'Not Found', message: 'Notification not found.' });
+      }
+
+      const isRecipient =
+        notif.target_user_id === user.id ||
+        (!notif.target_user_id && (notif.target_role === user.role || notif.target_role === 'ALL'));
+
+      if (!isRecipient) {
+        return res.status(403).json({ error: 'Forbidden', message: 'You cannot access another user’s notification.' });
+      }
+
+      const now = new Date().toISOString();
+      if (notif.target_user_id) {
+        await db.execute(
+          'UPDATE notifications SET is_read = ?, read_at = COALESCE(read_at, ?) WHERE id = ? AND target_user_id = ?',
+          [toDbBool(db, true), now, notif.id, user.id]
+        );
+      } else {
+        await db.execute(
+          'INSERT INTO notification_reads (notification_id, user_id, read_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING',
+          [notif.id, user.id, now]
+        );
+      }
+
+      return res.json({ success: true, id: notif.id, isRead: true, readAt: now });
+    } catch {
+      return res.status(500).json({ error: 'Internal Server Error', message: 'Unable to update notification.' });
+    }
+  });
+
+  app.post('/api/notifications/read-all', authenticateToken, async (req: AuthedRequest, res) => {
+    try {
+      const user = req.authUser!;
+      const now = new Date().toISOString();
+
+      await db.execute(
+        'UPDATE notifications SET is_read = ?, read_at = COALESCE(read_at, ?) WHERE target_user_id = ? AND is_read = ?',
+        [toDbBool(db, true), now, user.id, toDbBool(db, false)]
+      );
+
+      const broadcasts = await db.queryAll<{ id: string }>(
+        "SELECT id FROM notifications WHERE target_user_id IS NULL AND (target_role = ? OR target_role = 'ALL')",
+        [user.role]
+      );
+      for (const b of broadcasts) {
+        await db.execute(
+          'INSERT INTO notification_reads (notification_id, user_id, read_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING',
+          [b.id, user.id, now]
+        );
+      }
+
+      return res.json({ success: true });
+    } catch {
+      return res.status(500).json({ error: 'Internal Server Error', message: 'Unable to mark notifications as read.' });
+    }
+  });
+
+  app.post('/api/notifications/welcome-seen', authenticateToken, async (req: AuthedRequest, res) => {
+    try {
+      const user = req.authUser!;
+      const now = new Date().toISOString();
+      await db.execute(
+        'UPDATE users SET welcome_shown_at = COALESCE(welcome_shown_at, ?), updated_at = ? WHERE id = ?',
+        [now, now, user.id]
+      );
+      return res.json({ success: true, welcomeShownAt: now });
+    } catch {
+      return res.status(500).json({ error: 'Internal Server Error', message: 'Unable to update welcome preference.' });
+    }
+  });
+
+  app.post('/api/admin/announcements', authenticateToken, requireRole('ADMIN'), async (req: AuthedRequest, res) => {
+    try {
+      const actor = req.authUser!;
+      const title = String(req.body?.title || '').trim();
+      const message = String(req.body?.message || '').trim();
+      const targetRole = String(req.body?.targetRole || 'ALL').trim().toUpperCase();
+      const sendEmail = Boolean(req.body?.sendEmail);
+
+      const allowedRoles = new Set(['ALL', 'PATIENT', 'DOCTOR', 'HOSPITAL_STAFF', 'INSURANCE_REVIEWER', 'ADMIN']);
+      if (!title || title.length > 140) {
+        return res.status(400).json({ error: 'Bad Request', message: 'Announcement title is required (max 140 characters).' });
+      }
+      if (!message || message.length > 1000) {
+        return res.status(400).json({ error: 'Bad Request', message: 'Announcement message is required (max 1000 characters).' });
+      }
+      if (!allowedRoles.has(targetRole)) {
+        return res.status(400).json({ error: 'Bad Request', message: 'Invalid announcement audience.' });
+      }
+
+      const notifId = crypto.randomUUID();
+      const now = new Date().toISOString();
+      await db.execute(
+        `INSERT INTO notifications (
+          id, target_role, target_user_id, title, message, type, category, reference_pa_number, dedupe_key, is_read, created_at
+        ) VALUES (?, ?, NULL, ?, ?, 'SYSTEM_ALERT', 'ANNOUNCEMENT', NULL, NULL, ?, ?)`,
+        [notifId, targetRole, title, message, toDbBool(db, false), now]
+      );
+
+      let emailSentCount = 0;
+      let emailFailedCount = 0;
+      if (sendEmail) {
+        const recipients =
+          targetRole === 'ALL'
+            ? await db.queryAll<{ email: string; first_name: string }>(
+                "SELECT email, first_name FROM users WHERE status = 'ACTIVE' AND is_active = ? AND email_verified = ? AND deleted_at IS NULL",
+                [toDbBool(db, true), toDbBool(db, true)]
+              )
+            : await db.queryAll<{ email: string; first_name: string }>(
+                "SELECT email, first_name FROM users WHERE role = ? AND status = 'ACTIVE' AND is_active = ? AND email_verified = ? AND deleted_at IS NULL",
+                [targetRole, toDbBool(db, true), toDbBool(db, true)]
+              );
+        const baseUrl = await getFrontendBaseUrl(req);
+        for (const recipient of recipients) {
+          const tpl = buildAnnouncementEmailTemplate({
+            recipientName: recipient.first_name,
+            title,
+            message,
+            appBaseUrl: baseUrl
+          });
+          const result = await deliverEmail({ to: recipient.email, ...tpl });
+          if (result.sent) emailSentCount++;
+          else emailFailedCount++;
+        }
+      }
+
+      await writeAuditLog(db, {
+        userId: actor.id,
+        actorName: `${actor.firstName} ${actor.lastName}`,
+        actorRole: actor.role,
+        action: 'ADMIN_ANNOUNCEMENT_PUBLISHED',
+        entityType: 'NOTIFICATION',
+        entityId: notifId,
+        details: `Published announcement "${title}" to ${targetRole}`,
+        ipAddress: getClientIp(req)
+      });
+
+      return res.status(201).json({
+        success: true,
+        id: notifId,
+        targetRole,
+        emailSentCount,
+        emailFailedCount
+      });
+    } catch {
+      return res.status(500).json({ error: 'Internal Server Error', message: 'Unable to publish announcement.' });
+    }
+  });
+
+  // ============================================================
   // PROTECTED CLINICAL AUTHORIZATIONS & WORKFLOW ENDPOINTS
   // ============================================================
 
@@ -2385,6 +3050,34 @@ export async function createApp(options?: {
       status: payload.status || 'SUBMITTED'
     };
 
+    let patientEmail = payload.patientEmail ? normalizeEmail(String(payload.patientEmail)) : null;
+    let patientUserId = payload.patientUserId
+      ? String(payload.patientUserId).trim()
+      : payload.patientId
+        ? String(payload.patientId).trim()
+        : null;
+
+    if (patientUserId) {
+      const matchedPatient = await db.queryOne<{ id: string; email: string }>(
+        'SELECT id, email FROM users WHERE id = ? AND deleted_at IS NULL',
+        [patientUserId]
+      );
+      if (matchedPatient) {
+        patientUserId = matchedPatient.id;
+        if (!patientEmail) patientEmail = matchedPatient.email;
+      } else {
+        patientUserId = null;
+      }
+    } else if (patientEmail) {
+      const matchedPatient = await db.queryOne<{ id: string; email: string }>(
+        'SELECT id, email FROM users WHERE LOWER(TRIM(email)) = ? AND deleted_at IS NULL',
+        [patientEmail]
+      );
+      if (matchedPatient) {
+        patientUserId = matchedPatient.id;
+      }
+    }
+
     await db.execute(
       `INSERT INTO authorizations (
         id, pa_number, patient_email, patient_user_id, doctor_user_id, status, urgency, priority, priority_score, data_json, created_at, updated_at
@@ -2392,8 +3085,8 @@ export async function createApp(options?: {
       [
         id,
         paNumber,
-        payload.patientEmail || null,
-        payload.patientUserId || null,
+        patientEmail,
+        patientUserId,
         user.id,
         record.status,
         record.urgency || 'ROUTINE',
@@ -2404,6 +3097,55 @@ export async function createApp(options?: {
         now
       ]
     );
+
+    // Notify reviewers/staff + submitter confirmation (in-app first, then email)
+    await createNotificationRecord(db, {
+      targetRole: 'HOSPITAL_STAFF',
+      targetUserId: null,
+      title: 'Authorization Request Submitted',
+      message: `New request ${paNumber} submitted for ${record.patientName || 'Patient'} (${record.procedureName || 'procedure'}).`,
+      type: 'STATUS_UPDATE',
+      category: 'AUTH_SUBMITTED',
+      referencePaNumber: paNumber,
+      dedupeKey: `auth:${id}:SUBMITTED:HOSPITAL_STAFF`
+    });
+    await createNotificationRecord(db, {
+      targetRole: 'INSURANCE_REVIEWER',
+      targetUserId: null,
+      title: 'New Authorization in Queue',
+      message: `Prior authorization ${paNumber} is ready for intake and clinical review.`,
+      type: 'STATUS_UPDATE',
+      category: 'AUTH_SUBMITTED',
+      referencePaNumber: paNumber,
+      dedupeKey: `auth:${id}:SUBMITTED:INSURANCE_REVIEWER`
+    });
+    if (patientUserId) {
+      await createNotificationRecord(db, {
+        targetRole: 'PATIENT',
+        targetUserId: patientUserId,
+        title: 'Authorization Request Submitted',
+        message: `Your prior authorization request ${paNumber} has been submitted for review.`,
+        type: 'STATUS_UPDATE',
+        category: 'AUTH_SUBMITTED',
+        referencePaNumber: paNumber,
+        dedupeKey: `auth:${id}:SUBMITTED:PATIENT:${patientUserId}`
+      });
+    }
+
+    const baseUrl = await getFrontendBaseUrl(req);
+    const submitEmailTarget = patientEmail || user.email;
+    const submitRecipientName = patientEmail ? (record.patientName || 'Patient') : user.firstName;
+    if (submitEmailTarget) {
+      const tpl = buildAuthorizationEventEmailTemplate({
+        eventType: 'SUBMITTED',
+        recipientName: submitRecipientName,
+        paNumber,
+        procedureName: record.procedureName,
+        patientName: record.patientName,
+        appBaseUrl: baseUrl
+      });
+      await deliverEmail({ to: submitEmailTarget, ...tpl });
+    }
 
     await writeAuditLog(db, {
       userId: user.id,
@@ -2421,8 +3163,13 @@ export async function createApp(options?: {
 
   app.put('/api/authorizations/:id', authenticateToken, async (req: AuthedRequest, res) => {
     const user = req.authUser!;
-    const existing = await db.queryOne<{ patient_email: string | null; patient_user_id: string | null; data_json: string }>(
-      'SELECT patient_email, patient_user_id, data_json FROM authorizations WHERE id = ?',
+    const existing = await db.queryOne<{
+      patient_email: string | null;
+      patient_user_id: string | null;
+      doctor_user_id: string | null;
+      data_json: string;
+    }>(
+      'SELECT patient_email, patient_user_id, doctor_user_id, data_json FROM authorizations WHERE id = ?',
       [req.params.id]
     );
     if (!existing) {
@@ -2462,7 +3209,263 @@ export async function createApp(options?: {
       ]
     );
 
+    // Emit persistent notifications and emails only on real status transitions
+    if (prev.status !== updated.status) {
+      const paNumber = updated.paNumber;
+      const reason = updated.decisionReason || updated.additionalInfoRequested || undefined;
+      const baseUrl = await getFrontendBaseUrl(req);
+
+      const resolvePatientRecipient = async () => {
+        const candidateId = existing.patient_user_id || updated.patientUserId || updated.patientId;
+        if (candidateId) {
+          const pRow = await db.queryOne<{ id: string; email: string; first_name: string }>(
+            'SELECT id, email, first_name FROM users WHERE id = ? AND deleted_at IS NULL',
+            [String(candidateId).trim()]
+          );
+          if (pRow) return pRow;
+        }
+        const candidateEmail = existing.patient_email || updated.patientEmail;
+        if (candidateEmail) {
+          const pRow = await db.queryOne<{ id: string; email: string; first_name: string }>(
+            'SELECT id, email, first_name FROM users WHERE LOWER(TRIM(email)) = ? AND deleted_at IS NULL',
+            [normalizeEmail(String(candidateEmail))]
+          );
+          if (pRow) return pRow;
+        }
+        return null;
+      };
+
+      const resolveDoctorRecipient = async () => {
+        const docId = existing.doctor_user_id || updated.doctorId;
+        if (!docId) return null;
+        return db.queryOne<{ id: string; email: string; first_name: string }>(
+          'SELECT id, email, first_name FROM users WHERE id = ? AND deleted_at IS NULL',
+          [docId]
+        );
+      };
+
+      const eventMeta: Partial<Record<string, {
+        title: string;
+        message: string;
+        type: 'STATUS_UPDATE' | 'ACTION_REQUIRED';
+        category: string;
+        emailEvent?: AuthorizationEmailEvent;
+        notifyRoles?: string[];
+      }>> = {
+        SUBMITTED: {
+          title: 'Authorization Request Submitted',
+          message: `Request ${paNumber} has been submitted for clinical review.`,
+          type: 'STATUS_UPDATE',
+          category: 'AUTH_SUBMITTED',
+          emailEvent: 'SUBMITTED',
+          notifyRoles: ['HOSPITAL_STAFF', 'INSURANCE_REVIEWER']
+        },
+        APPROVED: {
+          title: 'Authorization Approved',
+          message: `Prior authorization ${paNumber} has been approved.${reason ? ` Note: ${reason}` : ''}`,
+          type: 'STATUS_UPDATE',
+          category: 'AUTH_APPROVED',
+          emailEvent: 'APPROVED'
+        },
+        DENIED: {
+          title: 'Authorization Request Denied',
+          message: `Prior authorization ${paNumber} was denied.${reason ? ` Reason: ${reason}` : ''}`,
+          type: 'ACTION_REQUIRED',
+          category: 'AUTH_DENIED',
+          emailEvent: 'DENIED'
+        },
+        ADDITIONAL_INFORMATION_REQUIRED: {
+          title: 'Additional Information Required',
+          message: `Reviewer requested supplemental documentation for ${paNumber}.${reason ? ` Details: ${reason}` : ''}`,
+          type: 'ACTION_REQUIRED',
+          category: 'INFO_REQUIRED',
+          emailEvent: 'ADDITIONAL_INFORMATION_REQUIRED'
+        },
+        READY_FOR_REVIEW: {
+          title: 'Ready for Clinical Review',
+          message: `Case ${paNumber} completed intake verification and is ready for reviewer adjudication.`,
+          type: 'STATUS_UPDATE',
+          category: 'WORKFLOW',
+          notifyRoles: ['INSURANCE_REVIEWER']
+        },
+        RESUBMITTED: {
+          title: 'Authorization Resubmitted',
+          message: `Case ${paNumber} was resubmitted with supplemental documentation.`,
+          type: 'ACTION_REQUIRED',
+          category: 'WORKFLOW',
+          notifyRoles: ['INSURANCE_REVIEWER']
+        },
+        SCHEDULED: {
+          title: 'Procedure Scheduled',
+          message: `Procedure for authorization ${paNumber} has been scheduled${updated.appointmentDate ? ` for ${new Date(updated.appointmentDate).toLocaleDateString()}` : ''}.`,
+          type: 'STATUS_UPDATE',
+          category: 'WORKFLOW'
+        },
+        APPEALED: {
+          title: 'Denial Appealed',
+          message: `A formal appeal was submitted for prior authorization ${paNumber}.`,
+          type: 'ACTION_REQUIRED',
+          category: 'WORKFLOW',
+          notifyRoles: ['INSURANCE_REVIEWER']
+        }
+      };
+
+      const meta = eventMeta[updated.status];
+      if (meta) {
+        const patient = await resolvePatientRecipient();
+        const doctor = await resolveDoctorRecipient();
+        const emailed = new Set<string>();
+
+        if (patient) {
+          await createNotificationRecord(db, {
+            targetRole: 'PATIENT',
+            targetUserId: patient.id,
+            title: meta.title,
+            message: meta.message,
+            type: meta.type,
+            category: meta.category,
+            referencePaNumber: paNumber,
+            dedupeKey: `auth:${prev.id}:${updated.status}:u:${patient.id}`
+          });
+          if (meta.emailEvent && patient.email) {
+            emailed.add(patient.email.toLowerCase());
+            const tpl = buildAuthorizationEventEmailTemplate({
+              eventType: meta.emailEvent,
+              recipientName: patient.first_name,
+              paNumber,
+              procedureName: updated.procedureName,
+              patientName: updated.patientName,
+              reason,
+              appBaseUrl: baseUrl
+            });
+            await dispatchTrackedEmail(db, deliverEmail, {
+              dedupeKey: `auth:${prev.id}:${updated.status}:email:p:${patient.id}`,
+              userId: patient.id,
+              recipientEmail: patient.email,
+              recipientName: patient.first_name,
+              eventType: 'AUTHORIZATION_STATUS_UPDATE',
+              subject: tpl.subject,
+              text: tpl.text,
+              html: tpl.html,
+              referenceEntityType: 'AUTHORIZATION',
+              referenceEntityId: paNumber
+            });
+          }
+        } else if (existing.patient_email && meta.emailEvent) {
+          emailed.add(existing.patient_email.toLowerCase());
+          const tpl = buildAuthorizationEventEmailTemplate({
+            eventType: meta.emailEvent,
+            recipientName: updated.patientName || 'Patient',
+            paNumber,
+            procedureName: updated.procedureName,
+            patientName: updated.patientName,
+            reason,
+            appBaseUrl: baseUrl
+          });
+          await dispatchTrackedEmail(db, deliverEmail, {
+            dedupeKey: `auth:${prev.id}:${updated.status}:email:pe:${existing.patient_email.toLowerCase()}`,
+            recipientEmail: existing.patient_email,
+            recipientName: updated.patientName || 'Patient',
+            eventType: 'AUTHORIZATION_STATUS_UPDATE',
+            subject: tpl.subject,
+            text: tpl.text,
+            html: tpl.html,
+            referenceEntityType: 'AUTHORIZATION',
+            referenceEntityId: paNumber
+          });
+        }
+
+        if (doctor) {
+          await createNotificationRecord(db, {
+            targetRole: 'DOCTOR',
+            targetUserId: doctor.id,
+            title: meta.title,
+            message: meta.message,
+            type: meta.type,
+            category: meta.category,
+            referencePaNumber: paNumber,
+            dedupeKey: `auth:${prev.id}:${updated.status}:u:${doctor.id}`
+          });
+          if (meta.emailEvent && doctor.email && !emailed.has(doctor.email.toLowerCase())) {
+            const tpl = buildAuthorizationEventEmailTemplate({
+              eventType: meta.emailEvent,
+              recipientName: doctor.first_name,
+              paNumber,
+              procedureName: updated.procedureName,
+              patientName: updated.patientName,
+              reason,
+              appBaseUrl: baseUrl
+            });
+            await dispatchTrackedEmail(db, deliverEmail, {
+              dedupeKey: `auth:${prev.id}:${updated.status}:email:d:${doctor.id}`,
+              userId: doctor.id,
+              recipientEmail: doctor.email,
+              recipientName: doctor.first_name,
+              eventType: 'AUTHORIZATION_STATUS_UPDATE',
+              subject: tpl.subject,
+              text: tpl.text,
+              html: tpl.html,
+              referenceEntityType: 'AUTHORIZATION',
+              referenceEntityId: paNumber
+            });
+          }
+        }
+
+        if (meta.notifyRoles) {
+          for (const targetRole of meta.notifyRoles) {
+            await createNotificationRecord(db, {
+              targetRole,
+              targetUserId: null,
+              title: meta.title,
+              message: meta.message,
+              type: meta.type,
+              category: meta.category,
+              referencePaNumber: paNumber,
+              dedupeKey: `auth:${prev.id}:${updated.status}:r:${targetRole}`
+            });
+          }
+        }
+      }
+
+      const googleToken = typeof req.headers['x-google-access-token'] === 'string'
+        ? req.headers['x-google-access-token'].trim()
+        : '';
+      if (googleToken) {
+        void tryAutoSyncSheetsIfEnabled(db, googleToken);
+      }
+    }
+
     return res.json(updated);
+  });
+
+  // Profile management, PDF documents, Google Drive & Google Sheets routes
+  registerWorkspaceRoutes(app, {
+    db,
+    jwtSecret: JWT_SECRET,
+    authenticateToken,
+    requireRole,
+    hydrateUser,
+    writeAuditLog,
+    getClientIp,
+    parseCookies,
+    refreshCookieName: REFRESH_COOKIE_NAME,
+    sha256Hex,
+    deliverEmail,
+    createNotificationRecord,
+    getFrontendBaseUrl
+  });
+
+  // Theme/notification preferences, additional document requests & email delivery management routes
+  registerEnhancementRoutes(app, {
+    db,
+    authenticateToken,
+    optionalAuthenticate,
+    requireRole,
+    writeAuditLog,
+    createNotificationRecord,
+    getFrontendBaseUrl,
+    getClientIp,
+    deliverEmail
   });
 
   // Admin-only live database schema & ERD introspection endpoint (viva inspection)
@@ -2526,6 +3529,11 @@ async function startServer() {
   const host = '0.0.0.0';
   app.listen(PORT, host, () => {
     console.log(`AuthFlow AI server running on http://${host}:${PORT} (${db.kind} persistence)`);
+    if (isSmtpConfigured()) {
+      void verifySmtpConnection();
+    } else {
+      console.warn('[AuthFlow SMTP] Startup status: NOT_CONFIGURED (SMTP_HOST, SMTP_USER, or SMTP_PASS missing)');
+    }
   });
 }
 

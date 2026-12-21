@@ -31,6 +31,7 @@ export const LoginPage: React.FC = () => {
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [googleLoading, setGoogleLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(locState?.successMessage || null);
 
@@ -127,6 +128,7 @@ export const LoginPage: React.FC = () => {
     setSuccessMessage(null);
     setUnverifiedEmailPrompt(false);
     setLoading(true);
+    setGoogleLoading(true);
     try {
       const authResult = await AuthService.authenticateWithGoogle({
         credential,
@@ -135,9 +137,10 @@ export const LoginPage: React.FC = () => {
       authenticateSession(authResult.token, authResult.user, authResult.role);
       navigate(authResult.redirectUrl, { replace: true });
     } catch (err: any) {
-      setErrorMessage(err?.message || 'Google authentication failed.');
+      setErrorMessage(err?.message || 'Google sign-in could not be completed. Please try again.');
     } finally {
       setLoading(false);
+      setGoogleLoading(false);
     }
   }, [authenticateSession, navigate]);
 
@@ -433,6 +436,7 @@ export const LoginPage: React.FC = () => {
                 onCredential={handleGoogleCredential}
                 onError={handleGoogleError}
                 disabled={loading}
+                loading={googleLoading}
               />
 
               <Link

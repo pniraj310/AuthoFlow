@@ -13,7 +13,11 @@ import {
   Activity,
   Building,
   ArrowRight,
-  History
+  History,
+  Megaphone,
+  Send,
+  CheckCircle2,
+  AlertCircle
 } from 'lucide-react';
 import {
   BarChart,
@@ -31,9 +35,56 @@ import {
 } from 'recharts';
 
 export const AdminDashboard: React.FC = () => {
-  const { authorizations, setSelectedAuthId } = useAuthFlow();
+  const { authorizations, setSelectedAuthId, loadNotifications } = useAuthFlow();
   const navigate = useNavigate();
   const [adminStats, setAdminStats] = useState<AdminDashboardStats | null>(null);
+  const [announcementTitle, setAnnouncementTitle] = useState('');
+  const [announcementMessage, setAnnouncementMessage] = useState('');
+  const [announcementAudience, setAnnouncementAudience] = useState('ALL');
+  const [announcementSendEmail, setAnnouncementSendEmail] = useState(false);
+  const [publishingAnnouncement, setPublishingAnnouncement] = useState(false);
+  const [announcementFeedback, setAnnouncementFeedback] = useState<{
+    kind: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
+  const handlePublishAnnouncement = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAnnouncementFeedback(null);
+    const title = announcementTitle.trim();
+    const message = announcementMessage.trim();
+    if (!title || !message) {
+      setAnnouncementFeedback({ kind: 'error', text: 'Title and message are required.' });
+      return;
+    }
+    setPublishingAnnouncement(true);
+    try {
+      const res = await AuthService.sendAdminAnnouncement({
+        title,
+        message,
+        targetRole: announcementAudience,
+        sendEmail: announcementSendEmail
+      });
+      setAnnouncementTitle('');
+      setAnnouncementMessage('');
+      setAnnouncementSendEmail(false);
+      const emailSummary = announcementSendEmail
+        ? ` Email delivery: ${res.emailSentCount} sent, ${res.emailFailedCount} failed.`
+        : '';
+      setAnnouncementFeedback({
+        kind: 'success',
+        text: `Announcement published to ${res.targetRole}.${emailSummary}`
+      });
+      void loadNotifications();
+    } catch (err: any) {
+      setAnnouncementFeedback({
+        kind: 'error',
+        text: err?.message || 'Unable to publish announcement.'
+      });
+    } finally {
+      setPublishingAnnouncement(false);
+    }
+  };
 
   const handleSelectAuth = (id: string) => {
     setSelectedAuthId(id);
@@ -194,6 +245,111 @@ export const AdminDashboard: React.FC = () => {
             </div>
           </div>
         </div>
+      </div>
+
+      {/* Platform Announcement Composer */}
+      <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-2xs space-y-4">
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+              <Megaphone className="w-4 h-4 text-teal-600" />
+              <span>Publish Announcement</span>
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Send a persistent in-app notification to a specific role or all users, with optional email delivery.
+            </p>
+          </div>
+        </div>
+
+        {announcementFeedback && (
+          <div
+            className={`p-3 rounded-lg border text-xs flex items-start gap-2 ${
+              announcementFeedback.kind === 'success'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                : 'bg-rose-50 border-rose-200 text-rose-900'
+            }`}
+          >
+            {announcementFeedback.kind === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+            ) : (
+              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+            )}
+            <span>{announcementFeedback.text}</span>
+          </div>
+        )}
+
+        <form onSubmit={(e) => void handlePublishAnnouncement(e)} className="space-y-3">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <div className="md:col-span-2">
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                Announcement Title
+              </label>
+              <input
+                type="text"
+                maxLength={140}
+                required
+                value={announcementTitle}
+                onChange={(e) => setAnnouncementTitle(e.target.value)}
+                placeholder="e.g., Scheduled Maintenance Window"
+                className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 focus:outline-none focus:ring-2 focus:ring-teal-500"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                Audience
+              </label>
+              <select
+                value={announcementAudience}
+                onChange={(e) => setAnnouncementAudience(e.target.value)}
+                className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-teal-500"
+              >
+                <option value="ALL">All Users</option>
+                <option value="PATIENT">Patients</option>
+                <option value="DOCTOR">Doctors</option>
+                <option value="HOSPITAL_STAFF">Hospital Staff</option>
+                <option value="INSURANCE_REVIEWER">Insurance Reviewers</option>
+                <option value="ADMIN">Administrators</option>
+              </select>
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+              Message
+            </label>
+            <textarea
+              rows={2}
+              maxLength={1000}
+              required
+              value={announcementMessage}
+              onChange={(e) => setAnnouncementMessage(e.target.value)}
+              placeholder="Write a clear update for recipients..."
+              className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 focus:outline-none focus:ring-2 focus:ring-teal-500"
+            />
+          </div>
+
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+            <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={announcementSendEmail}
+                onChange={(e) => setAnnouncementSendEmail(e.target.checked)}
+                className="rounded border-slate-300 text-teal-600 focus:ring-teal-500"
+              />
+              <span>Also send email notification to active verified recipients</span>
+            </label>
+
+            <button
+              type="submit"
+              disabled={publishingAnnouncement}
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-500 text-white text-xs font-semibold transition-colors disabled:opacity-50 cursor-pointer self-start sm:self-auto"
+            >
+              <Send className="w-3.5 h-3.5" />
+              <span>{publishingAnnouncement ? 'Publishing...' : 'Publish Announcement'}</span>
+            </button>
+          </div>
+        </form>
       </div>
 
       {/* Real-Time Urgent SLA Countdown Monitor */}
